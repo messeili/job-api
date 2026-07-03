@@ -1,0 +1,150 @@
+# Architecture — Job Processing API
+
+**This design is LOCKED.** Implementation follows it exactly; changes require explicit sign-off.
+
+## Overview
+
+Queue-backed background job API. Postgres is **both** the queue and the state store — no Redis, no broker. Two deployables built from one image:
+
+- **api** — HTTP interface (submit jobs, poll status, list, stats).
+- **worker** — claim loop(s) pulling jobs with `FOR UPDATE SKIP LOCKED`, plus a reaper recovering crashed workers.
+
+Job lifecycle:
+
+```
+pending ──claim──▶ running ──▶ succeeded (terminal)
+   ▲                  │
+   │                  ├──▶ failed (terminal)
+   └──retry/reaper────┘
+```
+
+Retryable errors requeue the job as `pending` with exponential backoff; a lease + reaper recover jobs whose worker crashed. `attempts` increments **at claim time**.
+
+## Schema (migration 001)
+
+```sql
+CREATE TABLE jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  type text NOT NULL,
+  payload jsonb NOT NULL,
+  status text NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','running','succeeded','failed')),
+  attempts int NOT NULL DEFAULT 0,
+  max_attempts int NOT NULL DEFAULT 5,
+  run_at timestamptz NOT NULL DEFAULT now(),
+  lease_expires_at timestamptz,
+  progress int NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+  result jsonb,
+  last_error text,
+  idempotency_key text UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_jobs_claim ON jobs (run_at, created_at) WHERE status = 'pending';
+CREATE INDEX idx_jobs_list  ON jobs (created_at DESC, id DESC);
+CREATE INDEX idx_jobs_reaper ON jobs (lease_expires_at) WHERE status = 'running';
+
+CREATE TABLE api_keys (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text NOT NULL,
+  key_hash text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+Migration 002 adds fixtures: `products` (sku text PK, name, price_cents int, category text, stock int, updated_at) and `orders` (id, product_sku, quantity, unit_price_cents, category, ordered_at) — ~40 products and ~1000 orders spread over the last 60 days, seeded deterministically (no randomness at runtime).
+
+## Queue operations (raw SQL via `pg`)
+
+### Claim (verbatim — this exact statement)
+
+```sql
+UPDATE jobs SET
+  status = 'running', attempts = attempts + 1,
+  lease_expires_at = now() + make_interval(secs => $1), updated_at = now()
+WHERE id = (
+  SELECT id FROM jobs
+  WHERE status = 'pending' AND run_at <= now()
+  ORDER BY created_at
+  LIMIT 1
+  FOR UPDATE SKIP LOCKED
+)
+RETURNING *;
+```
+
+### Progress (doubles as heartbeat — extends the lease)
+
+```sql
+UPDATE jobs SET progress=$2, lease_expires_at = now() + make_interval(secs=>$3),
+updated_at=now() WHERE id=$1 AND status='running';
+```
+
+### Failure handling
+
+- **Retryable** failure: `status='pending'`, `run_at = now() + backoff(attempts)`, `lease_expires_at=NULL`, `last_error=$err` — only while `attempts < max_attempts`, otherwise `status='failed'`.
+- **Non-retryable**: `status='failed'` immediately.
+- `backoff(n) = min(RETRY_CAP_MS, RETRY_BASE_MS * 2^(n-1)) + random(0, RETRY_JITTER_MS)`.
+- Errors carry a class: `RetryableError` / `NonRetryableError`; unknown errors default to retryable.
+
+### Reaper (every REAPER_INTERVAL_MS) — TWO branches, in this order
+
+1. Dead-letter exhausted crashers:
+
+```sql
+UPDATE jobs SET status='failed', lease_expires_at=NULL,
+  last_error='lease expired after max attempts (worker crash suspected)',
+  updated_at=now()
+WHERE status='running' AND lease_expires_at < now()
+  AND attempts >= max_attempts RETURNING id;
+```
+
+2. Requeue the rest:
+
+```sql
+UPDATE jobs SET status='pending', lease_expires_at=NULL, updated_at=now()
+WHERE status='running' AND lease_expires_at < now()
+  AND attempts < max_attempts RETURNING id;
+```
+
+Log every reaped id at warn level, tagged with which branch.
+
+*Rationale:* a crashed worker throws no exception, so the handler-side "attempts exhausted → failed" transition never fires for crash-loops; the reaper is the only place it can live. Integration test required: expired lease + `attempts = max` → `failed`, not requeued.
+
+## Worker process
+
+`WORKER_CONCURRENCY` independent claim loops + one reaper loop. Empty claim → sleep `POLL_INTERVAL_MS`. SIGTERM → stop claiming, await in-flight jobs, exit 0. **All time math uses DB `now()`, never process clocks.**
+
+## API (all under auth except /healthz)
+
+Auth: `X-API-Key` header; sha256 hash looked up in `api_keys`; `timingSafeEqual`; 401 otherwise. Demo key from env `API_KEY` is seeded (hashed) by the migrate step.
+
+| Endpoint | Behavior |
+|---|---|
+| `POST /jobs` | Body `{type, payload}` (+ optional `Idempotency-Key` header). Validate `type ∈ {catalog_import, sales_report}`; validate payload with the Zod schema for that type (discriminated union); reject > `MAX_PAYLOAD_BYTES` with 413; insert; `202 {id, status:'pending'}`. Idempotency-Key conflict → return the existing job, 202, same id. |
+| `GET /jobs/:id` | `{id,type,status,progress,attempts,max_attempts,result,last_error,created_at,updated_at}`; 404 if unknown. |
+| `GET /jobs?status=&type=&limit=&cursor=` | Keyset pagination on `(created_at,id)` DESC; limit default 20 max 100; response `{items, next_cursor}`. |
+| `GET /stats` | `{by_status:{...}, by_type:{...}, oldest_pending_age_seconds}`. |
+| `GET /healthz` | No auth. `200 {ok:true}` iff `SELECT 1` succeeds. |
+| `GET /docs` | Swagger via `@nestjs/swagger`. |
+
+## Job handlers
+
+Handler registry maps `type → handler`; handlers receive `(job, ctx)` where `ctx` has `reportProgress(pct)` and a child logger bound to `job_id`.
+
+### catalog_import
+
+Payload: `{ csv: string, delimiter?: ',' }`. CSV header: `sku,name,price_cents,category,stock`. Parse; malformed header or empty file → `NonRetryableError`. Validate each row (sku nonempty, price_cents int ≥ 0, stock int ≥ 0); valid rows UPSERT into `products` by sku; invalid rows collected as `{line, error}`. Progress = processed/total. Result: `{rows_total, imported, failed_rows}`. Row failures do NOT fail the job.
+
+### sales_report
+
+Payload: `{ from: ISO date, to: ISO date, chunk_size?: 200, simulate_failures?: 0 }`. `from > to` → `NonRetryableError`. If `attempts <= simulate_failures` → throw `RetryableError('simulated transient failure')` — the retry demo hook. Aggregate orders in `[from,to]` in chunks: `total_orders`, `total_revenue_cents`, `avg_order_value_cents`, `by_category {orders, revenue_cents}`, `top_products` (top 5 by revenue). Progress per chunk. Result = the aggregate object.
+
+## Deployment (docker compose, cold start, single command)
+
+`postgres` (healthcheck `pg_isready`) → `migrate` (one-shot, runs SQL files in order + seeds demo API key, `restart: "no"`, depends_on postgres healthy) → `api` and `worker` (same image, different command, depends_on migrate `service_completed_successfully`). Worker service: **no `container_name`, no host ports** (must survive `--scale worker=3`). API publishes 3000. `.env.example` committed; compose reads it; sane defaults so `docker compose up --build` works from a fresh clone with zero manual steps.
+
+## Test strategy (the suite is the deliverable's spine)
+
+- **Unit**: backoff math (inject RNG for determinism) · Zod schemas accept/reject tables · CSV row validation · error classification · auth guard.
+- **Integration (Testcontainers)**: THE MONEY TEST — insert 50 pending jobs, run 10 parallel claimers until drained, assert every job claimed exactly once and processed exactly once · retry path: failing job returns to pending with attempts+1 and run_at in the future · attempts exhaustion → failed · reaper requeues an expired lease · reaper dead-letters expired lease at max attempts · idempotency replay returns same id · catalog_import end-to-end incl. partial failures · sales_report end-to-end against seeded fixtures incl. simulate_failures.
+- **E2E (Supertest)**: 401 without key · submit→poll to succeeded with worker running · list filters + cursor walk · 413 oversized payload · healthz.
