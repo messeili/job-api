@@ -53,7 +53,7 @@ export function salesReport(pool: Pool): JobHandler {
          ORDER BY id LIMIT $4`,
         [from, to, cursor, chunk_size],
       );
-      // Orders shrinking mid-run would otherwise loop forever on the count.
+      // If orders vanish mid-run, stop instead of looping forever.
       if (rows.length === 0) break;
       for (const row of rows) {
         revenue += row.line_cents;

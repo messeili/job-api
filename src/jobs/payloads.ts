@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
-// Handlers re-parse with these schemas: the worker is its own deployable
-// and a jobs row is an untyped boundary, plus safeParse fills the defaults.
+// Handlers re-parse with these schemas: a jobs row is untyped to the
+// worker, and parsing fills the defaults.
 export const catalogImportSchema = z.strictObject({
   csv: z.string(),
   delimiter: z.string().length(1).default(','),

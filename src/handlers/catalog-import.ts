@@ -1,25 +1,30 @@
 import { Pool } from 'pg';
+import { z } from 'zod';
 import { catalogImportSchema } from '../jobs/payloads';
 import { NonRetryableError } from '../queue/errors';
 import type { JobHandler } from './registry';
 
 const HEADER = ['sku', 'name', 'price_cents', 'category', 'stock'];
 
-export interface CatalogRow {
-  sku: string;
-  name: string;
-  price_cents: number;
-  category: string;
-  stock: number;
-}
+// Not z.coerce: Number('') is 0, which would let empty cells through.
+const intCell = z
+  .string()
+  .regex(/^\d+$/, 'must be a non-negative integer')
+  .transform(Number);
+
+const rowSchema = z.strictObject({
+  sku: z.string().min(1, 'must be nonempty'),
+  name: z.string(),
+  price_cents: intCell,
+  category: z.string(),
+  stock: intCell,
+});
+
+export type CatalogRow = z.infer<typeof rowSchema>;
 
 export interface ParsedCatalog {
   rows: CatalogRow[];
   failed_rows: { line: number; error: string }[];
-}
-
-function nonNegativeInt(raw: string): number | null {
-  return /^\d+$/.test(raw) ? Number(raw) : null;
 }
 
 export function parseCatalogCsv(csv: string, delimiter: string): ParsedCatalog {
@@ -44,23 +49,18 @@ export function parseCatalogCsv(csv: string, delimiter: string): ParsedCatalog {
       });
       continue;
     }
-    const [sku, name, price, category, stock] = cells.map((c) => c.trim());
-    const price_cents = nonNegativeInt(price);
-    const stockUnits = nonNegativeInt(stock);
-    if (!sku) {
-      parsed.failed_rows.push({ line, error: 'sku must be nonempty' });
-    } else if (price_cents === null) {
-      parsed.failed_rows.push({
-        line,
-        error: 'price_cents must be a non-negative integer',
-      });
-    } else if (stockUnits === null) {
-      parsed.failed_rows.push({
-        line,
-        error: 'stock must be a non-negative integer',
-      });
+    const row = rowSchema.safeParse(
+      Object.fromEntries(HEADER.map((name, col) => [name, cells[col].trim()])),
+    );
+    if (row.success) {
+      parsed.rows.push(row.data);
     } else {
-      parsed.rows.push({ sku, name, price_cents, category, stock: stockUnits });
+      parsed.failed_rows.push({
+        line,
+        error: row.error.issues
+          .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+          .join('; '),
+      });
     }
   }
   return parsed;
@@ -80,7 +80,7 @@ export function catalogImport(pool: Pool): JobHandler {
     );
     const total = rows.length + failed_rows.length;
 
-    // Bad rows are already "processed" by the parse; only upserts remain.
+    // Failed rows count as processed too — only valid rows need an upsert.
     let processed = failed_rows.length;
     let reported = -1;
     for (const row of rows) {
@@ -95,7 +95,7 @@ export function catalogImport(pool: Pool): JobHandler {
       );
       processed++;
       const pct = Math.floor((processed / total) * 100);
-      // Skip no-op heartbeats: a big CSV moves pct far slower than rows.
+      // One DB update per percent, not per row.
       if (pct !== reported) {
         reported = pct;
         await ctx.reportProgress(pct);

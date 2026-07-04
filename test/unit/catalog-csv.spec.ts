@@ -55,6 +55,7 @@ describe('parseCatalogCsv', () => {
     ['negative price_cents', 'A-1,Widget,-5,tools,10', 'price_cents'],
     ['non-integer price_cents', 'A-1,Widget,19.99,tools,10', 'price_cents'],
     ['non-numeric price_cents', 'A-1,Widget,cheap,tools,10', 'price_cents'],
+    ['empty price_cents', 'A-1,Widget,,tools,10', 'price_cents'],
     ['negative stock', 'A-1,Widget,1999,tools,-1', 'stock'],
     ['non-integer stock', 'A-1,Widget,1999,tools,1.5', 'stock'],
     ['too few columns', 'A-1,Widget,1999', 'column'],
