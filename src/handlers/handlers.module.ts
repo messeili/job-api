@@ -1,12 +1,21 @@
 import { Module } from '@nestjs/common';
+import { Pool } from 'pg';
+import { PG_POOL } from '../db/db.module';
+import { catalogImport } from './catalog-import';
 import { HANDLERS, HandlerRegistry } from './registry';
-
-// Job handlers land in M5; until then the registry is empty and any
-// submitted job fails fast as an unknown type.
-const handlers: HandlerRegistry = {};
+import { salesReport } from './sales-report';
 
 @Module({
-  providers: [{ provide: HANDLERS, useValue: handlers }],
+  providers: [
+    {
+      provide: HANDLERS,
+      inject: [PG_POOL],
+      useFactory: (pool: Pool): HandlerRegistry => ({
+        catalog_import: catalogImport(pool),
+        sales_report: salesReport(pool),
+      }),
+    },
+  ],
   exports: [HANDLERS],
 })
 export class HandlersModule {}
