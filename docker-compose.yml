@@ -14,7 +14,7 @@ services:
       - pgdata:/var/lib/postgresql/data
 
   migrate:
-    build: .
+    image: job-api:local
     command: ['node', 'dist/db/migrate.js']
     restart: 'no'
     env_file: .env.example
@@ -26,6 +26,7 @@ services:
 
   api:
     build: .
+    image: job-api:local
     command: ['node', 'dist/main.api.js']
     ports:
       - '3000:3000'
@@ -39,7 +40,7 @@ services:
   # No container_name and no host ports: this service must survive
   # `docker compose up --scale worker=3`.
   worker:
-    build: .
+    image: job-api:local
     command: ['node', 'dist/main.worker.js']
     env_file: .env.example
     environment:
