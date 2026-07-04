@@ -150,13 +150,14 @@ Payload: `{ from: ISO date, to: ISO date, chunk_size?: 200, simulate_failures?: 
 ```mermaid
 %%{init: {'flowchart': {'defaultRenderer': 'elk', 'curve': 'linear'}}}%%
 flowchart LR
-    P("&nbsp;<br/>pending<br/>&nbsp;") -- claim, attempts+1 --> R("&nbsp;<br/>running<br/>&nbsp;")
-    R -- handler done --> S(succeeded)
-    R -- fatal, exhausted, or dead-letter --> F(failed)
-    R -. retry or reaper requeue .-> P
+    C([POST /jobs]) -- job created --> P("&nbsp;<br/>pending<br/>&nbsp;")
+    P -- a worker claims it --> R("&nbsp;<br/>running<br/>&nbsp;")
+    R -- finished successfully --> S([succeeded])
+    R -- permanent error, or no retries left --> F([failed])
+    R -. temporary error or worker crash: back to the queue .-> P
 ```
 
-Back to `pending`: retryable error with attempts left (`run_at = now()+backoff`) or reaper requeue of an expired lease. To `failed`: non-retryable error, retryable error on the last attempt, or reaper dead-letter of an expired lease at max attempts.
+A job waits in `pending` until exactly one worker claims it (`attempts+1`, lease started). From `running` there are three exits: it finishes and stores its result (`succeeded`); it hits a permanent error — or runs out of retries — and stops for good (`failed`); or something temporary goes wrong — a retryable error, or the worker dies and the reaper notices the expired lease — and it goes back to `pending` to be tried again after the backoff delay. `succeeded` and `failed` are final.
 
 ### Happy path — submit, heartbeat, complete
 
