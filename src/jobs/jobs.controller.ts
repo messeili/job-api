@@ -14,7 +14,10 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  ApiBody,
+  ApiHeader,
   ApiOperation,
+  ApiQuery,
   ApiResponse,
   ApiSecurity,
   ApiTags,
@@ -87,6 +90,47 @@ export class JobsController {
       'Body is {type, payload}; type is catalog_import or sales_report. ' +
       'An Idempotency-Key header makes retries return the original job.',
   })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description:
+      'Optional client-chosen key; a retry with the same key returns the original job.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['type', 'payload'],
+      properties: {
+        type: {
+          type: 'string',
+          enum: ['catalog_import', 'sales_report'],
+        },
+        payload: {
+          type: 'object',
+          description:
+            'Shape depends on type — see the examples; validated with Zod.',
+        },
+      },
+    },
+    examples: {
+      catalog_import: {
+        summary: 'CSV upsert into products',
+        value: {
+          type: 'catalog_import',
+          payload: {
+            csv: 'sku,name,price_cents,category,stock\nA-1,Anvil,4999,tools,12',
+          },
+        },
+      },
+      sales_report: {
+        summary: 'Chunked aggregation; simulate_failures demos retries',
+        value: {
+          type: 'sales_report',
+          payload: { from: '2026-05-01', to: '2026-07-01', chunk_size: 200 },
+        },
+      },
+    },
+  })
   @ApiResponse({ status: 202, description: 'Job accepted (or replayed)' })
   @ApiResponse({ status: 400, description: 'Unknown type or invalid payload' })
   @ApiResponse({ status: 413, description: 'Body exceeds MAX_PAYLOAD_BYTES' })
@@ -112,6 +156,26 @@ export class JobsController {
 
   @Get()
   @ApiOperation({ summary: 'List jobs, newest first, keyset-paginated' })
+  @ApiQuery({
+    name: 'status',
+    required: false,
+    enum: ['pending', 'running', 'succeeded', 'failed'],
+  })
+  @ApiQuery({
+    name: 'type',
+    required: false,
+    enum: ['catalog_import', 'sales_report'],
+  })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+  })
+  @ApiQuery({
+    name: 'cursor',
+    required: false,
+    description: 'next_cursor from the previous page',
+  })
   async list(@Query() query: Record<string, unknown>) {
     const parsed = listQuerySchema.safeParse(query);
     if (!parsed.success) {

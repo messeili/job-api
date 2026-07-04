@@ -93,6 +93,59 @@ describe('api (e2e)', () => {
     await api().get('/docs').expect(200);
   });
 
+  it('documents submit body, type dropdown and optional idempotency header', async () => {
+    interface OpenApiOperation {
+      parameters?: {
+        name: string;
+        required?: boolean;
+        schema?: { enum?: string[] };
+      }[];
+      requestBody?: {
+        content: Record<
+          string,
+          {
+            schema?: {
+              required?: string[];
+              properties?: Record<string, { enum?: string[] }>;
+            };
+          }
+        >;
+      };
+    }
+
+    const res = await api().get('/docs-json').expect(200);
+    const doc = res.body as {
+      paths: Record<string, Record<string, OpenApiOperation>>;
+    };
+
+    const submit = doc.paths['/jobs'].post;
+    const schema = submit.requestBody?.content['application/json'].schema;
+    expect(schema?.required).toEqual(['type', 'payload']);
+    expect(schema?.properties?.type.enum).toEqual([
+      'catalog_import',
+      'sales_report',
+    ]);
+    expect(schema?.properties?.payload).toBeDefined();
+
+    const idem = submit.parameters?.find((p) => p.name === 'Idempotency-Key');
+    expect(idem?.required).toBe(false);
+
+    const list = doc.paths['/jobs'].get;
+    const names = (list.parameters ?? []).map((p) => p.name);
+    expect(names).toEqual(
+      expect.arrayContaining(['status', 'type', 'limit', 'cursor']),
+    );
+    const status = list.parameters?.find((p) => p.name === 'status');
+    expect(status?.schema?.enum).toEqual([
+      'pending',
+      'running',
+      'succeeded',
+      'failed',
+    ]);
+    const type = list.parameters?.find((p) => p.name === 'type');
+    expect(type?.schema?.enum).toEqual(['catalog_import', 'sales_report']);
+  });
+
   describe('auth', () => {
     it.each([
       ['POST /jobs', () => api().post('/jobs').send(catalogBody)],
