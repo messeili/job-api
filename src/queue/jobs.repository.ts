@@ -57,6 +57,19 @@ export class JobsRepository {
     );
   }
 
+  async updateProgress(
+    id: string,
+    progress: number,
+    leaseSeconds: number,
+  ): Promise<void> {
+    await this.pool.query(
+      `UPDATE jobs SET progress = $2,
+         lease_expires_at = now() + make_interval(secs => $3), updated_at = now()
+       WHERE id = $1 AND status = 'running'`,
+      [id, progress, leaseSeconds],
+    );
+  }
+
   async fail(job: Job, error: unknown): Promise<void> {
     const message = error instanceof Error ? error.message : String(error);
     if (isRetryable(error) && job.attempts < job.max_attempts) {
