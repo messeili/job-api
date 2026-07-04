@@ -243,6 +243,29 @@ flowchart LR
 
 Auth = sha256 of `X-API-Key` looked up in `api_keys` with `timingSafeEqual`. Size gate = raw body vs `MAX_PAYLOAD_BYTES`. Valid = known type + that type's Zod schema. An idempotency replay returns the previously created job unchanged.
 
+### Idempotent submission — why the Idempotency-Key exists
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant P as Postgres
+
+    C->>A: POST /jobs + Idempotency-Key: k1
+    A->>P: INSERT … ON CONFLICT (idempotency_key) DO UPDATE … RETURNING *
+    P-->>A: new row J1
+    A-->>C: ✗ 202 lost (timeout / network blip / client crash)
+
+    Note over C: client cannot tell "job created,<br/>response lost" from "job never created" —<br/>so it retries
+
+    C->>A: retry — same body, same Idempotency-Key: k1
+    A->>P: same INSERT — conflicts on k1
+    P-->>A: existing row J1
+    A-->>C: 202 {id: J1} — same job, no duplicate work
+```
+
+`POST` is not naturally idempotent: a client that retries after a lost response would enqueue the same work twice (a catalog imported twice, a report billed twice). The client can opt out of that risk by sending an `Idempotency-Key` header — any string it picks that uniquely names the *logical* submission (a UUID minted before the first attempt, or a business key like `catalog-2026-07-04`). The key is stored in `jobs.idempotency_key` (UNIQUE); a replay hits the conflict and gets back the original job — same id, 202, no new row. The header is optional: without it every `POST` creates a fresh job. The no-op `ON CONFLICT … DO UPDATE … RETURNING *` makes create-or-replay a single atomic statement, so even concurrent duplicate submits all receive the same job.
+
 ## Test strategy (the suite is the deliverable's spine)
 
 - **Unit**: backoff math (inject RNG for determinism) · Zod schemas accept/reject tables · CSV row validation · error classification · auth guard.
