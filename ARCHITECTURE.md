@@ -149,17 +149,17 @@ Payload: `{ from: ISO date, to: ISO date, chunk_size?: 200, simulate_failures?: 
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending : POST /jobs → 202
-    pending --> running : claim (FOR UPDATE SKIP LOCKED)<br/>attempts+1, lease = now()+LEASE_SECONDS
-    running --> succeeded : handler returns<br/>result stored, progress=100
-    running --> pending : RetryableError, attempts < max<br/>run_at = now()+backoff(attempts)
-    running --> pending : reaper requeue<br/>lease expired, attempts < max
-    running --> failed : NonRetryableError
-    running --> failed : RetryableError, attempts = max
-    running --> failed : reaper dead-letter<br/>lease expired, attempts = max
+    direction LR
+    [*] --> pending
+    pending --> running : claim, attempts+1
+    running --> succeeded : handler done
+    running --> pending : retry or reaper requeue
+    running --> failed : fatal, exhausted, or dead-letter
     succeeded --> [*]
     failed --> [*]
 ```
+
+Back to `pending`: retryable error with attempts left (`run_at = now()+backoff`) or reaper requeue of an expired lease. To `failed`: non-retryable error, retryable error on the last attempt, or reaper dead-letter of an expired lease at max attempts.
 
 ### Happy path — submit, heartbeat, complete
 
@@ -195,15 +195,16 @@ The progress update **is** the heartbeat: one statement both reports progress an
 ### Failure classification, backoff and jitter
 
 ```mermaid
-flowchart TD
-    T[handler throws] --> C{NonRetryableError?}
-    C -- yes --> F["failed (terminal)<br/>last_error saved, lease cleared"]
-    C -- "no — RetryableError or unknown<br/>(unknown defaults to retryable)" --> A{attempts < max_attempts?}
+flowchart LR
+    T([handler throws]) --> C{non-retryable?}
+    C -- yes --> F[failed]
+    C -- no --> A{attempts left?}
     A -- no --> F
-    A -- yes --> B["backoff = min(RETRY_CAP_MS, RETRY_BASE_MS * 2^(attempts-1))<br/>+ random(0, RETRY_JITTER_MS)  ← jitter breaks the thundering herd"]
-    B --> R["pending again<br/>run_at = now() + backoff, lease cleared"]
-    R -. "claimed again later, attempts+1" .-> T
+    A -- yes --> B[backoff + jitter] --> R[pending]
+    R -. reclaim, attempts+1 .-> T
 ```
+
+Unknown errors count as retryable. The wait is `min(RETRY_CAP_MS, RETRY_BASE_MS * 2^(attempts-1)) + random(0, RETRY_JITTER_MS)` — exponential growth, capped at 5 min, with jitter to break the thundering herd. Either terminal branch saves `last_error` and clears the lease.
 
 ### Crash recovery — lease + reaper
 
@@ -228,17 +229,19 @@ sequenceDiagram
 ### POST /jobs — request path
 
 ```mermaid
-flowchart TD
-    REQ[POST /jobs] --> K{"X-API-Key: sha256 hash in api_keys?<br/>(timingSafeEqual)"}
-    K -- no --> R401[401]
-    K -- yes --> S{"body > MAX_PAYLOAD_BYTES?"}
-    S -- yes --> R413[413]
-    S -- no --> V{"type known AND Zod payload valid?"}
-    V -- no --> R400[400]
-    V -- yes --> I{"Idempotency-Key already stored?"}
-    I -- "yes — replay" --> R202B["202 — the existing job, same id"]
-    I -- no --> INS["INSERT (pending)"] --> R202["202 {id, status: pending}"]
+flowchart LR
+    REQ([POST /jobs]) --> K{auth?}
+    K -- no --> E401[401]
+    K -- yes --> S{size ok?}
+    S -- no --> E413[413]
+    S -- yes --> V{payload valid?}
+    V -- no --> E400[400]
+    V -- yes --> I{idem-key seen?}
+    I -- yes --> OLD[202 same id]
+    I -- no --> INS[insert pending] --> NEW[202 new id]
 ```
+
+Auth = sha256 of `X-API-Key` looked up in `api_keys` with `timingSafeEqual`. Size gate = raw body vs `MAX_PAYLOAD_BYTES`. Valid = known type + that type's Zod schema. An idempotency replay returns the previously created job unchanged.
 
 ## Test strategy (the suite is the deliverable's spine)
 
