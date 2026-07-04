@@ -148,9 +148,9 @@ Payload: `{ from: ISO date, to: ISO date, chunk_size?: 200, simulate_failures?: 
 ### Job state machine
 
 ```mermaid
-%%{init: {'flowchart': {'curve': 'linear'}}}%%
+%%{init: {'flowchart': {'defaultRenderer': 'elk', 'curve': 'linear'}}}%%
 flowchart LR
-    P(pending) -- claim, attempts+1 --> R(running)
+    P("&nbsp;<br/>pending<br/>&nbsp;") -- claim, attempts+1 --> R("&nbsp;<br/>running<br/>&nbsp;")
     R -- handler done --> S(succeeded)
     R -- fatal, exhausted, or dead-letter --> F(failed)
     R -. retry or reaper requeue .-> P
