@@ -151,10 +151,10 @@ Payload: `{ from: ISO date, to: ISO date, chunk_size?: 200, simulate_failures?: 
 %%{init: {'flowchart': {'defaultRenderer': 'elk', 'curve': 'linear'}}}%%
 flowchart LR
     C([POST /jobs]) -- job created --> P("&nbsp;<br/>pending<br/>&nbsp;")
-    P -- a worker claims it --> R("&nbsp;<br/>running<br/>&nbsp;")
+    P -- a worker claims it, lease starts --> R("&nbsp;<br/>running<br/>&nbsp;")
     R -- finished successfully --> S([succeeded])
     R -- permanent error, or no retries left --> F([failed])
-    R -. temporary error or worker crash: back to the queue .-> P
+    R -. temporary error, or lease expired after a crash: back to the queue .-> P
 ```
 
 A job waits in `pending` until exactly one worker claims it (`attempts+1`, lease started). From `running` there are three exits: it finishes and stores its result (`succeeded`); it hits a permanent error — or runs out of retries — and stops for good (`failed`); or something temporary goes wrong — a retryable error, or the worker dies and the reaper notices the expired lease — and it goes back to `pending` to be tried again after the backoff delay. `succeeded` and `failed` are final.
