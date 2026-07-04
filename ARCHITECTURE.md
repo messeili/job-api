@@ -148,15 +148,12 @@ Payload: `{ from: ISO date, to: ISO date, chunk_size?: 200, simulate_failures?: 
 ### Job state machine
 
 ```mermaid
-stateDiagram-v2
-    direction LR
-    [*] --> pending
-    pending --> running : claim, attempts+1
-    running --> succeeded : handler done
-    running --> pending : retry or reaper requeue
-    running --> failed : fatal, exhausted, or dead-letter
-    succeeded --> [*]
-    failed --> [*]
+%%{init: {'flowchart': {'curve': 'linear'}}}%%
+flowchart LR
+    P(pending) -- claim, attempts+1 --> R(running)
+    R -- handler done --> S(succeeded)
+    R -- fatal, exhausted, or dead-letter --> F(failed)
+    R -. retry or reaper requeue .-> P
 ```
 
 Back to `pending`: retryable error with attempts left (`run_at = now()+backoff`) or reaper requeue of an expired lease. To `failed`: non-retryable error, retryable error on the last attempt, or reaper dead-letter of an expired lease at max attempts.
@@ -195,6 +192,7 @@ The progress update **is** the heartbeat: one statement both reports progress an
 ### Failure classification, backoff and jitter
 
 ```mermaid
+%%{init: {'flowchart': {'curve': 'linear'}}}%%
 flowchart LR
     T([handler throws]) --> C{non-retryable?}
     C -- yes --> F[failed]
@@ -229,6 +227,7 @@ sequenceDiagram
 ### POST /jobs — request path
 
 ```mermaid
+%%{init: {'flowchart': {'curve': 'linear'}}}%%
 flowchart LR
     REQ([POST /jobs]) --> K{auth?}
     K -- no --> E401[401]
