@@ -33,3 +33,13 @@ DATABASE_URL, PORT=3000, API_KEY (demo key, seeded hashed at migrate),
 WORKER_CONCURRENCY=5, POLL_INTERVAL_MS=1000, LEASE_SECONDS=60,
 REAPER_INTERVAL_MS=30000, RETRY_BASE_MS=3000, RETRY_CAP_MS=300000,
 RETRY_JITTER_MS=1000, MAX_ATTEMPTS=5, MAX_PAYLOAD_BYTES=1048576
+
+## Code style — write like the repo owner
+- Comments explain WHY, never WHAT. Clear code gets no comment.
+- No section-divider comments, no numbered-step comments, no emoji.
+- No filler names (data, result2, helperFn). Short, direct names.
+- Validate once at the boundary; don't re-check everywhere.
+- No abstractions without a second user: no interface with one
+  implementation, no utils file with one function.
+- Plain functions unless Nest requires a class.
+- Match existing files exactly: import order, spacing, naming.
