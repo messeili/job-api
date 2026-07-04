@@ -143,6 +143,103 @@ Payload: `{ from: ISO date, to: ISO date, chunk_size?: 200, simulate_failures?: 
 
 `postgres` (healthcheck `pg_isready`) → `migrate` (one-shot, runs SQL files in order + seeds demo API key, `restart: "no"`, depends_on postgres healthy) → `api` and `worker` (same image, different command, depends_on migrate `service_completed_successfully`). Worker service: **no `container_name`, no host ports** (must survive `--scale worker=3`). API publishes 3000. `.env.example` committed; compose reads it; sane defaults so `docker compose up --build` works from a fresh clone with zero manual steps.
 
+## Flow diagrams
+
+### Job state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending : POST /jobs → 202
+    pending --> running : claim (FOR UPDATE SKIP LOCKED)<br/>attempts+1, lease = now()+LEASE_SECONDS
+    running --> succeeded : handler returns<br/>result stored, progress=100
+    running --> pending : RetryableError, attempts < max<br/>run_at = now()+backoff(attempts)
+    running --> pending : reaper requeue<br/>lease expired, attempts < max
+    running --> failed : NonRetryableError
+    running --> failed : RetryableError, attempts = max
+    running --> failed : reaper dead-letter<br/>lease expired, attempts = max
+    succeeded --> [*]
+    failed --> [*]
+```
+
+### Happy path — submit, heartbeat, complete
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant P as Postgres
+    participant W as Worker
+
+    C->>A: POST /jobs {type, payload}
+    A->>P: INSERT (status=pending)
+    A-->>C: 202 {id, status: pending}
+
+    loop every POLL_INTERVAL_MS until a row wins
+        W->>P: claim — UPDATE … SKIP LOCKED
+    end
+    P-->>W: job (running, attempts=1, lease +60s)
+
+    loop per unit of work
+        W->>P: reportProgress(pct) — progress=pct AND lease=now()+60s (heartbeat)
+        C->>A: GET /jobs/:id
+        A-->>C: {status: running, progress: pct}
+    end
+
+    W->>P: complete — succeeded, result, progress=100
+    C->>A: GET /jobs/:id
+    A-->>C: {status: succeeded, result}
+```
+
+The progress update **is** the heartbeat: one statement both reports progress and pushes the lease deadline forward, so a job that reports progress can never be reaped mid-work.
+
+### Failure classification, backoff and jitter
+
+```mermaid
+flowchart TD
+    T[handler throws] --> C{NonRetryableError?}
+    C -- yes --> F["failed (terminal)<br/>last_error saved, lease cleared"]
+    C -- "no — RetryableError or unknown<br/>(unknown defaults to retryable)" --> A{attempts < max_attempts?}
+    A -- no --> F
+    A -- yes --> B["backoff = min(RETRY_CAP_MS, RETRY_BASE_MS * 2^(attempts-1))<br/>+ random(0, RETRY_JITTER_MS)  ← jitter breaks the thundering herd"]
+    B --> R["pending again<br/>run_at = now() + backoff, lease cleared"]
+    R -. "claimed again later, attempts+1" .-> T
+```
+
+### Crash recovery — lease + reaper
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant P as Postgres
+    participant R as Reaper loop
+
+    W->>P: claim → lease_expires_at = now()+60s
+    W->>P: reportProgress(30) → lease extended
+    Note over W: worker crashes (kill -9, OOM)<br/>no exception, no cleanup
+    Note over P: job stuck in running,<br/>lease_expires_at passes silently
+
+    loop every REAPER_INTERVAL_MS
+        R->>P: 1) dead-letter — running, lease expired, attempts ≥ max → failed
+        R->>P: 2) requeue — running, lease expired, attempts < max → pending
+        P-->>R: reaped ids → logged at warn, tagged by branch
+    end
+```
+
+### POST /jobs — request path
+
+```mermaid
+flowchart TD
+    REQ[POST /jobs] --> K{"X-API-Key: sha256 hash in api_keys?<br/>(timingSafeEqual)"}
+    K -- no --> R401[401]
+    K -- yes --> S{"body > MAX_PAYLOAD_BYTES?"}
+    S -- yes --> R413[413]
+    S -- no --> V{"type known AND Zod payload valid?"}
+    V -- no --> R400[400]
+    V -- yes --> I{"Idempotency-Key already stored?"}
+    I -- "yes — replay" --> R202B["202 — the existing job, same id"]
+    I -- no --> INS["INSERT (pending)"] --> R202["202 {id, status: pending}"]
+```
+
 ## Test strategy (the suite is the deliverable's spine)
 
 - **Unit**: backoff math (inject RNG for determinism) · Zod schemas accept/reject tables · CSV row validation · error classification · auth guard.
