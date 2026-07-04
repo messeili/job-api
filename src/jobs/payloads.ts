@@ -8,9 +8,7 @@ export const catalogImportSchema = z.strictObject({
 });
 
 export const salesReportSchema = z.strictObject({
-  from: z.iso.date(),
-  to: z.iso.date(),
-  chunk_size: z.number().int().min(1).default(200),
+  csv: z.string(),
   simulate_failures: z.number().int().min(0).default(0),
 });
 

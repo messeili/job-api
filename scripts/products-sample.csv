@@ -1,0 +1,51 @@
+sku,name,price_cents,category,stock
+ELEC-001,Wireless Mouse,2499,electronics,20
+ELEC-002,Mechanical Keyboard,8999,electronics,144
+ELEC-003,USB-C Hub 7-in-1,4599,electronics,114
+ELEC-004,Noise-Cancelling Headset,15999,electronics,144
+ELEC-005,"27"" IPS Monitor",27999,electronics,90
+ELEC-006,1080p Webcam,5999,electronics,208
+ELEC-007,Portable SSD 1TB,11999,electronics,68
+ELEC-008,Smart Speaker,7999,electronics,190
+HOME-001,French Press,3499,home,207
+HOME-002,Cast Iron Skillet,4999,home,142
+HOME-003,Robot Vacuum,34999,home,97
+HOME-004,LED Desk Lamp,2999,home,185
+HOME-005,Air Purifier,18999,home,206
+HOME-006,Knife Set 6-Piece,8499,home,115
+HOME-007,Electric Kettle,4299,home,162
+HOME-008,Weighted Blanket,6999,home,163
+SPRT-001,Yoga Mat,2899,sports,205
+SPRT-002,Adjustable Dumbbells,24999,sports,133
+SPRT-003,Trail Running Shoes,12999,sports,70
+SPRT-004,Insulated Water Bottle,2499,sports,125
+SPRT-005,Resistance Band Set,1999,sports,46
+SPRT-006,Cycling Helmet,7499,sports,12
+SPRT-007,Foam Roller,2699,sports,88
+SPRT-008,Jump Rope Pro,1499,sports,200
+BOOK-001,Designing Data Systems,4599,books,64
+BOOK-002,The Pragmatic Coder,3999,books,168
+BOOK-003,Postgres Deep Dive,5499,books,203
+BOOK-004,Distributed by Default,4899,books,95
+BOOK-005,Refactoring Rituals,4299,books,137
+BOOK-006,The Queue Book,3599,books,78
+BOOK-007,APIs You Can Trust,4099,books,101
+BOOK-008,Observability Field Guide,4799,books,37
+TOYS-001,Building Blocks 500pc,5999,toys,178
+TOYS-002,RC Off-Road Car,8999,toys,118
+TOYS-003,Puzzle 1000 Pieces,1999,toys,186
+TOYS-004,Plush Dinosaur XL,2999,toys,71
+TOYS-005,Science Experiment Kit,4499,toys,124
+TOYS-006,Wooden Train Set,6499,toys,157
+TOYS-007,Board Game: Orbit,3999,toys,114
+TOYS-008,Magnetic Tiles 100pc,7999,toys,21
+NEW-001,Sample Product 1,16056,home,91
+NEW-002,Sample Product 2,18803,books,78
+NEW-003,Sample Product 3,1090,electronics,55
+NEW-004,Sample Product 4,9153,books,78
+NEW-005,Sample Product 5,19511,home,26
+NEW-006,Sample Product 6,1676,home,41
+NEW-007,Sample Product 7,3715,electronics,80
+NEW-008,Sample Product 8,2752,sports,57
+NEW-009,Sample Product 9,18872,sports,77
+NEW-010,Sample Product 10,607,sports,32

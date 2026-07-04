@@ -11,10 +11,13 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  Req,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import {
-  ApiBody,
   ApiHeader,
   ApiOperation,
   ApiQuery,
@@ -22,6 +25,7 @@ import {
   ApiSecurity,
   ApiTags,
 } from '@nestjs/swagger';
+import type { Request } from 'express';
 import { z } from 'zod';
 import { ApiKeyGuard } from '../auth/api-key.guard';
 import { APP_CONFIG } from '../config/config';
@@ -57,6 +61,30 @@ function decodeCursor(cursor: string): { createdAt: string; id: string } {
   return { createdAt, id };
 }
 
+// The multipart form is flat (type + file + simulate_failures); reshape it
+// into the same {type, payload} the JSON body carries so one schema
+// validates both.
+function fromForm(body: unknown, file?: { buffer: Buffer }): unknown {
+  const form = (body ?? {}) as Record<string, unknown>;
+  if (!file) {
+    throw new BadRequestException('a csv file upload is required');
+  }
+  const payload: Record<string, unknown> = {
+    csv: file.buffer.toString('utf8'),
+  };
+  if (form.type === 'sales_report') {
+    const raw = form.simulate_failures;
+    // Form fields arrive as strings. An empty field means "not sent", and
+    // non-numeric text goes through untouched for Zod to reject —
+    // z.coerce.number() would silently turn both into a number.
+    if (raw !== undefined && raw !== '') {
+      payload.simulate_failures =
+        typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+    }
+  }
+  return { type: form.type, payload };
+}
+
 function toJobView(job: Job) {
   return {
     id: job.id,
@@ -84,11 +112,14 @@ export class JobsController {
 
   @Post()
   @HttpCode(202)
+  @UseInterceptors(FileInterceptor('file'))
   @ApiOperation({
     summary: 'Submit a job',
     description:
-      'Body is {type, payload}; type is catalog_import or sales_report. ' +
-      'An Idempotency-Key header makes retries return the original job.',
+      'Pick the type and attach the matching csv file — products for ' +
+      'catalog_import, orders for sales_report. Ready-made samples live in ' +
+      'scripts/products-sample.csv and scripts/orders-sample.csv. An ' +
+      'Idempotency-Key header makes retries return the original job.',
   })
   // Must match @Headers('idempotency-key') exactly, or swagger renders the
   // auto-detected required param next to this one.
@@ -98,49 +129,18 @@ export class JobsController {
     description:
       'Optional client-chosen key; a retry with the same key returns the original job.',
   })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['type', 'payload'],
-      properties: {
-        type: {
-          type: 'string',
-          enum: ['catalog_import', 'sales_report'],
-        },
-        payload: {
-          type: 'object',
-          description:
-            'Shape depends on type — see the examples; validated with Zod.',
-        },
-      },
-    },
-    examples: {
-      catalog_import: {
-        summary: 'CSV upsert into products',
-        value: {
-          type: 'catalog_import',
-          payload: {
-            csv: 'sku,name,price_cents,category,stock\nA-1,Anvil,4999,tools,12',
-          },
-        },
-      },
-      sales_report: {
-        summary: 'Aggregate orders in a date range',
-        value: {
-          type: 'sales_report',
-          payload: { from: '2026-05-01', to: '2026-07-01' },
-        },
-      },
-    },
-  })
   @ApiResponse({ status: 202, description: 'Job accepted (or replayed)' })
   @ApiResponse({ status: 400, description: 'Unknown type or invalid payload' })
   @ApiResponse({ status: 413, description: 'Body exceeds MAX_PAYLOAD_BYTES' })
   async submit(
+    @Req() req: Request,
     @Body() body: unknown,
+    @UploadedFile() file?: { buffer: Buffer },
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<{ id: string; status: Job['status'] }> {
-    const parsed = jobRequestSchema.safeParse(body);
+    const parsed = jobRequestSchema.safeParse(
+      req.is('multipart/form-data') ? fromForm(body, file) : body,
+    );
     if (!parsed.success) {
       throw new BadRequestException({
         message: 'invalid job request',

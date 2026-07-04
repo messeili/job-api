@@ -90,7 +90,7 @@ describe('api-side job queries', () => {
     it('returns newest first, filtered by status and type', async () => {
       const older = await insert({
         type: 'sales_report',
-        payload: { from: '2026-01-01', to: '2026-02-01' },
+        payload: { csv: 'product_sku,quantity,unit_price_cents,category' },
       });
       const newer = await insert();
       await pool.query(
@@ -143,7 +143,7 @@ describe('api-side job queries', () => {
       await insert();
       await insert({
         type: 'sales_report',
-        payload: { from: '2026-01-01', to: '2026-02-01' },
+        payload: { csv: 'product_sku,quantity,unit_price_cents,category' },
       });
       const failed = await insert();
       await pool.query(`UPDATE jobs SET status = 'failed' WHERE id = $1`, [

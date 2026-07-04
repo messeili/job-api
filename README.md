@@ -16,8 +16,8 @@ Needs Docker. From a fresh clone:
 docker compose up --build
 ```
 
-That starts Postgres, runs migrations + seeds (demo API key, ~40 products,
-~1000 orders), then starts the API on port 3000 and one worker. Workers scale
+That starts Postgres, runs migrations + seeds (demo API key, ~40 products),
+then starts the API on port 3000 and one worker. Workers scale
 horizontally:
 
 ```bash
@@ -28,13 +28,18 @@ Submit a job and poll it:
 
 ```bash
 curl -s -X POST localhost:3000/jobs \
-  -H 'X-API-Key: dev-api-key' -H 'Content-Type: application/json' \
-  -d '{"type":"sales_report","payload":{"from":"2026-05-01","to":"2026-07-01"}}'
+  -H 'X-API-Key: dev-api-key' \
+  -F type=sales_report -F file=@scripts/orders-sample.csv
 # → 202 {"id":"<uuid>","status":"pending"}
 
 curl -s localhost:3000/jobs/<uuid> -H 'X-API-Key: dev-api-key'
 # → {"status":"succeeded","progress":100,"result":{...},...}
 ```
+
+Interactive API docs (Swagger): <http://localhost:3000/docs>. To try it
+there, use the sample CSVs committed in [scripts/](scripts/): pick a type in
+the POST /jobs form and attach `scripts/products-sample.csv`
+(catalog_import) or `scripts/orders-sample.csv` (sales_report) as the file.
 
 ## Demo
 
@@ -46,15 +51,26 @@ With the stack running:
 
 Walks the whole system: a catalog import with a deliberately bad row (row
 failures are reported in the result, they don't fail the job), a sales report
-with `simulate_failures: 2` so you can watch attempts climb through two
-retries before succeeding, an idempotency replay, the job list, and stats.
-Needs `jq`.
+over the committed 300-row [orders-sample.csv](scripts/orders-sample.csv)
+uploaded as a multipart form with `simulate_failures=2` so you can watch
+attempts climb through two retries before succeeding, an idempotency replay,
+the job list, and stats. Needs `jq`.
 
 ## API
 
 Auth is an `X-API-Key` header (demo key: `dev-api-key`, seeded at migrate).
 Everything except `/healthz` returns 401 without it. Interactive docs at
-`/docs` (Swagger).
+[/docs](http://localhost:3000/docs) (Swagger).
+
+Both job types are submitted the same way: a `multipart/form-data` form with
+a `type` and a csv `file`. In Swagger that's a type dropdown and a file
+picker — sample files to attach live in `scripts/` (`products-sample.csv`
+for catalog_import, `orders-sample.csv` for sales_report). The same
+`{type, payload}` shape is also accepted as a JSON body (scripts and tests
+use it), and the sales_report form additionally accepts the
+`simulate_failures` demo hook. Either way the body is capped at
+`MAX_PAYLOAD_BYTES` (default 1 MiB → 413), which fits roughly 20k CSV rows
+per upload.
 
 | Endpoint | Behavior |
 |---|---|
@@ -66,11 +82,14 @@ Everything except `/healthz` returns 401 without it. Interactive docs at
 
 Job types:
 
-- **catalog_import** — `{csv, delimiter?}`. Upserts valid rows into
-  `products`; invalid rows come back as `{line, error}` in the result.
-- **sales_report** — `{from, to, chunk_size?, simulate_failures?}`. Chunked
-  aggregation over seeded `orders`; `simulate_failures: n` makes the first
-  `n` attempts throw a retryable error — the retry/backoff demo hook.
+- **catalog_import** — `{csv, delimiter?}`, header
+  `sku,name,price_cents,category,stock`. Upserts valid rows into `products`;
+  invalid rows come back as `{line, error}` in the result.
+- **sales_report** — `{csv, simulate_failures?}`, header
+  `product_sku,quantity,unit_price_cents,category`. Aggregates the uploaded
+  orders (totals, by-category, top products); invalid rows are reported like
+  catalog_import. `simulate_failures: n` makes the first `n` attempts throw
+  a retryable error — the retry/backoff demo hook.
 
 ## Configuration
 
@@ -116,6 +135,6 @@ src/
   queue/      claim/complete/fail/reaper SQL, backoff, worker loops
   handlers/   catalog_import, sales_report
 migrations/   plain SQL, run in filename order
-scripts/      demo.sh
+scripts/      demo.sh, products-sample.csv, orders-sample.csv
 test/         unit / integration / e2e
 ```

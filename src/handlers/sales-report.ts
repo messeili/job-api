@@ -1,19 +1,80 @@
-import { Pool } from 'pg';
+import { z } from 'zod';
 import { salesReportSchema } from '../jobs/payloads';
 import { NonRetryableError, RetryableError } from '../queue/errors';
 import type { JobHandler } from './registry';
 
-const IN_RANGE =
-  "ordered_at >= $1::date AND ordered_at < $2::date + interval '1 day'";
+const HEADER = ['product_sku', 'quantity', 'unit_price_cents', 'category'];
 
-const UUID_MIN = '00000000-0000-0000-0000-000000000000';
+// Not z.coerce: Number('') is 0, which would let empty cells through.
+const countCell = z
+  .string()
+  .regex(/^[1-9]\d*$/, 'must be a positive integer')
+  .transform(Number);
+
+const centsCell = z
+  .string()
+  .regex(/^\d+$/, 'must be a non-negative integer')
+  .transform(Number);
+
+const rowSchema = z.strictObject({
+  product_sku: z.string().min(1, 'must be nonempty'),
+  quantity: countCell,
+  unit_price_cents: centsCell,
+  category: z.string(),
+});
+
+export type OrderRow = z.infer<typeof rowSchema>;
+
+export interface ParsedOrders {
+  rows: OrderRow[];
+  failed_rows: { line: number; error: string }[];
+}
+
+export function parseOrdersCsv(csv: string): ParsedOrders {
+  const lines = csv.split(/\r?\n/);
+  const header = lines[0]?.trim();
+  if (!header) throw new NonRetryableError('empty csv');
+  if (header !== HEADER.join(',')) {
+    throw new NonRetryableError(
+      `malformed header: expected ${HEADER.join(',')}`,
+    );
+  }
+
+  const parsed: ParsedOrders = { rows: [], failed_rows: [] };
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    const line = i + 1;
+    const cells = lines[i].split(',');
+    if (cells.length !== HEADER.length) {
+      parsed.failed_rows.push({
+        line,
+        error: `expected ${HEADER.length} columns, got ${cells.length}`,
+      });
+      continue;
+    }
+    const row = rowSchema.safeParse(
+      Object.fromEntries(HEADER.map((name, col) => [name, cells[col].trim()])),
+    );
+    if (row.success) {
+      parsed.rows.push(row.data);
+    } else {
+      parsed.failed_rows.push({
+        line,
+        error: row.error.issues
+          .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+          .join('; '),
+      });
+    }
+  }
+  return parsed;
+}
 
 interface Bucket {
   orders: number;
   revenue_cents: number;
 }
 
-export function salesReport(pool: Pool): JobHandler {
+export function salesReport(): JobHandler {
   return async (job, ctx) => {
     const payload = salesReportSchema.safeParse(job.payload);
     if (!payload.success) {
@@ -21,58 +82,44 @@ export function salesReport(pool: Pool): JobHandler {
         `invalid sales_report payload: ${payload.error.message}`,
       );
     }
-    const { from, to, chunk_size, simulate_failures } = payload.data;
-    if (from > to) {
-      throw new NonRetryableError(`from (${from}) is after to (${to})`);
-    }
-    if (job.attempts <= simulate_failures) {
+    if (job.attempts <= payload.data.simulate_failures) {
       throw new RetryableError('simulated transient failure');
     }
-
-    const counted = await pool.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM orders WHERE ${IN_RANGE}`,
-      [from, to],
-    );
-    const total = counted.rows[0].n;
+    const { rows, failed_rows } = parseOrdersCsv(payload.data.csv);
+    const total = rows.length + failed_rows.length;
 
     const by_category: Record<string, Bucket> = {};
     const bySku = new Map<string, Bucket>();
     let revenue = 0;
-    let processed = 0;
-    let cursor = UUID_MIN;
-    while (processed < total) {
-      const { rows } = await pool.query<{
-        id: string;
-        category: string;
-        sku: string;
-        line_cents: number;
-      }>(
-        `SELECT id, category, product_sku AS sku,
-                quantity * unit_price_cents AS line_cents
-         FROM orders WHERE ${IN_RANGE} AND id > $3::uuid
-         ORDER BY id LIMIT $4`,
-        [from, to, cursor, chunk_size],
-      );
-      // If orders vanish mid-run, stop instead of looping forever.
-      if (rows.length === 0) break;
-      for (const row of rows) {
-        revenue += row.line_cents;
-        const category = (by_category[row.category] ??= {
-          orders: 0,
-          revenue_cents: 0,
-        });
-        category.orders++;
-        category.revenue_cents += row.line_cents;
-        const product = bySku.get(row.sku) ?? { orders: 0, revenue_cents: 0 };
-        product.orders++;
-        product.revenue_cents += row.line_cents;
-        bySku.set(row.sku, product);
+    // Failed rows count as processed too — only valid rows are aggregated.
+    let processed = failed_rows.length;
+    let reported = -1;
+    for (const row of rows) {
+      const line_cents = row.quantity * row.unit_price_cents;
+      revenue += line_cents;
+      const category = (by_category[row.category] ??= {
+        orders: 0,
+        revenue_cents: 0,
+      });
+      category.orders++;
+      category.revenue_cents += line_cents;
+      const product = bySku.get(row.product_sku) ?? {
+        orders: 0,
+        revenue_cents: 0,
+      };
+      product.orders++;
+      product.revenue_cents += line_cents;
+      bySku.set(row.product_sku, product);
+      processed++;
+      const pct = Math.floor((processed / total) * 100);
+      // One DB update per percent, not per row.
+      if (pct !== reported) {
+        reported = pct;
+        await ctx.reportProgress(pct);
       }
-      processed += rows.length;
-      cursor = rows[rows.length - 1].id;
-      await ctx.reportProgress(
-        Math.min(100, Math.floor((processed / total) * 100)),
-      );
+    }
+    if (failed_rows.length > 0) {
+      ctx.logger.warn({ failed_rows }, 'order rows rejected');
     }
 
     const top_products = [...bySku.entries()]
@@ -83,12 +130,13 @@ export function salesReport(pool: Pool): JobHandler {
       )
       .slice(0, 5);
     return {
-      total_orders: processed,
+      total_orders: rows.length,
       total_revenue_cents: revenue,
       avg_order_value_cents:
-        processed === 0 ? 0 : Math.round(revenue / processed),
+        rows.length === 0 ? 0 : Math.round(revenue / rows.length),
       by_category,
       top_products,
+      failed_rows,
     };
   };
 }

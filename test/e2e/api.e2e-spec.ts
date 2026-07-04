@@ -93,7 +93,7 @@ describe('api (e2e)', () => {
     await api().get('/docs').expect(200);
   });
 
-  it('documents submit body, type dropdown and optional idempotency header', async () => {
+  it('documents the multipart submit form and optional idempotency header', async () => {
     interface OpenApiOperation {
       parameters?: {
         name: string;
@@ -119,13 +119,17 @@ describe('api (e2e)', () => {
     };
 
     const submit = doc.paths['/jobs'].post;
-    const schema = submit.requestBody?.content['application/json'].schema;
-    expect(schema?.required).toEqual(['type', 'payload']);
-    expect(schema?.properties?.type.enum).toEqual([
+    expect(Object.keys(submit.requestBody?.content ?? {})).toEqual([
+      'multipart/form-data',
+    ]);
+
+    const multipart = submit.requestBody?.content['multipart/form-data'].schema;
+    expect(multipart?.required).toEqual(['type', 'file']);
+    expect(multipart?.properties?.type.enum).toEqual([
       'catalog_import',
       'sales_report',
     ]);
-    expect(schema?.properties?.payload).toBeDefined();
+    expect(Object.keys(multipart?.properties ?? {})).toEqual(['type', 'file']);
 
     const idem = (submit.parameters ?? []).filter(
       (p) => p.name.toLowerCase() === 'idempotency-key',
@@ -179,7 +183,7 @@ describe('api (e2e)', () => {
     it('rejects an invalid payload for a known type with 400', async () => {
       await post({
         type: 'sales_report',
-        payload: { from: 'yesterday' },
+        payload: { simulate_failures: 2 },
       }).expect(400);
     });
 
@@ -204,6 +208,106 @@ describe('api (e2e)', () => {
         .set('Idempotency-Key', 'imp-other')
         .expect(202);
       expect((other.body as SubmitBody).id).not.toBe(firstBody.id);
+    });
+  });
+
+  describe('POST /jobs as multipart form', () => {
+    const CSV = 'sku,name,price_cents,category,stock\nUP-1,Upload,500,tools,2';
+    const form = () => api().post('/jobs').set('X-API-Key', KEY);
+
+    it('enqueues a catalog_import from an uploaded csv file', async () => {
+      const res = await form()
+        .field('type', 'catalog_import')
+        .attach('file', Buffer.from(CSV), 'products.csv')
+        .expect(202);
+      const body = res.body as SubmitBody;
+      expect(body.id).toMatch(UUID);
+      expect(body.status).toBe('pending');
+
+      const { rows } = await pool.query<{
+        type: string;
+        payload: { csv: string; delimiter: string };
+      }>('SELECT type, payload FROM jobs WHERE id = $1', [body.id]);
+      expect(rows[0].type).toBe('catalog_import');
+      expect(rows[0].payload).toEqual({ csv: CSV, delimiter: ',' });
+    });
+
+    it('enqueues a sales_report from an uploaded csv file', async () => {
+      const orders =
+        'product_sku,quantity,unit_price_cents,category\nA-1,2,500,tools';
+      const res = await form()
+        .field('type', 'sales_report')
+        .field('simulate_failures', '2')
+        .attach('file', Buffer.from(orders), 'orders.csv')
+        .expect(202);
+      const { rows } = await pool.query<{ payload: unknown }>(
+        'SELECT payload FROM jobs WHERE id = $1',
+        [(res.body as SubmitBody).id],
+      );
+      expect(rows[0].payload).toEqual({ csv: orders, simulate_failures: 2 });
+    });
+
+    it('treats an empty simulate_failures field as absent, not zero-by-coercion', async () => {
+      const orders = 'product_sku,quantity,unit_price_cents,category';
+      const res = await form()
+        .field('type', 'sales_report')
+        .field('simulate_failures', '')
+        .attach('file', Buffer.from(orders), 'orders.csv')
+        .expect(202);
+      const { rows } = await pool.query<{ payload: unknown }>(
+        'SELECT payload FROM jobs WHERE id = $1',
+        [(res.body as SubmitBody).id],
+      );
+      expect(rows[0].payload).toEqual({ csv: orders, simulate_failures: 0 });
+    });
+
+    it('400s a non-numeric simulate_failures field', async () => {
+      await form()
+        .field('type', 'sales_report')
+        .field('simulate_failures', 'two')
+        .attach(
+          'file',
+          Buffer.from('product_sku,quantity,unit_price_cents,category'),
+          'orders.csv',
+        )
+        .expect(400);
+    });
+
+    it('400s either type without a file and an unknown type', async () => {
+      await form().field('type', 'catalog_import').expect(400);
+      await form().field('type', 'sales_report').expect(400);
+      await form().field('type', 'email_blast').expect(400);
+    });
+
+    it('401s without a key', async () => {
+      await api()
+        .post('/jobs')
+        .field('type', 'catalog_import')
+        .attach('file', Buffer.from(CSV), 'products.csv')
+        .expect(401);
+    });
+
+    it('rejects a file over MAX_PAYLOAD_BYTES with 413', async () => {
+      await form()
+        .field('type', 'catalog_import')
+        .attach('file', Buffer.from('x'.repeat(3000)), 'big.csv')
+        .expect(413);
+    });
+
+    it('replays an Idempotency-Key with the same id', async () => {
+      const first = await form()
+        .set('Idempotency-Key', 'upload-e2e')
+        .field('type', 'catalog_import')
+        .attach('file', Buffer.from(CSV), 'products.csv')
+        .expect(202);
+      const replay = await form()
+        .set('Idempotency-Key', 'upload-e2e')
+        .field('type', 'catalog_import')
+        .attach('file', Buffer.from(CSV), 'products.csv')
+        .expect(202);
+      expect((replay.body as SubmitBody).id).toBe(
+        (first.body as SubmitBody).id,
+      );
     });
   });
 
@@ -297,7 +401,7 @@ describe('api (e2e)', () => {
       await post(catalogBody).expect(202);
       await post({
         type: 'sales_report',
-        payload: { from: '2026-01-01', to: '2026-02-01' },
+        payload: { csv: 'product_sku,quantity,unit_price_cents,category' },
       }).expect(202);
 
       const byType = await api()

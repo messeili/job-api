@@ -7,16 +7,6 @@ CREATE TABLE products (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE orders (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  product_sku text NOT NULL REFERENCES products (sku),
-  quantity int NOT NULL CHECK (quantity > 0),
-  unit_price_cents int NOT NULL CHECK (unit_price_cents >= 0),
-  category text NOT NULL,
-  ordered_at timestamptz NOT NULL
-);
-CREATE INDEX idx_orders_ordered_at ON orders (ordered_at);
-
 INSERT INTO products (sku, name, price_cents, category, stock) VALUES
   ('ELEC-001', 'Wireless Mouse',            2499, 'electronics', 140),
   ('ELEC-002', 'Mechanical Keyboard',       8999, 'electronics',  75),
@@ -58,28 +48,3 @@ INSERT INTO products (sku, name, price_cents, category, stock) VALUES
   ('TOYS-006', 'Wooden Train Set',          6499, 'toys',         60),
   ('TOYS-007', 'Board Game: Orbit',         3999, 'toys',         95),
   ('TOYS-008', 'Magnetic Tiles 100pc',      7999, 'toys',         70);
-
--- Deterministic fixture orders: every value is derived from md5(i) — a pure
--- function of the series index — so re-running the migration on a fresh
--- database always produces the same 1000 rows (timestamps are offsets from
--- now() at seed time, spread over the trailing 60 days).
-WITH prods AS (
-  SELECT sku,
-         price_cents,
-         category,
-         row_number() OVER (ORDER BY sku) AS rn,
-         count(*) OVER () AS total
-  FROM products
-)
-INSERT INTO orders (product_sku, quantity, unit_price_cents, category, ordered_at)
-SELECT p.sku,
-       1 + (h.h1 % 5),
-       p.price_cents,
-       p.category,
-       now() - make_interval(mins => h.h2 % (60 * 24 * 60))
-FROM generate_series(1, 1000) AS i
-CROSS JOIN LATERAL (
-  SELECT (('x' || substr(md5(i::text), 1, 8))::bit(32)::int & 2147483647) AS h1,
-         (('x' || substr(md5(i::text), 9, 8))::bit(32)::int & 2147483647) AS h2
-) AS h
-JOIN prods p ON p.rn = 1 + (h.h1 % p.total);

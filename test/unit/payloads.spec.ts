@@ -34,52 +34,34 @@ describe('jobRequestSchema', () => {
   });
 
   describe('sales_report', () => {
-    it('accepts a date range and defaults chunk_size and simulate_failures', () => {
+    const csv =
+      'product_sku,quantity,unit_price_cents,category\nELEC-001,2,2499,electronics';
+
+    it('accepts an orders csv and defaults simulate_failures', () => {
       const parsed = jobRequestSchema.parse({
         type: 'sales_report',
-        payload: { from: '2026-05-01', to: '2026-06-01' },
+        payload: { csv },
       });
-      expect(parsed.payload).toMatchObject({
-        chunk_size: 200,
-        simulate_failures: 0,
-      });
+      expect(parsed.type).toBe('sales_report');
+      expect(parsed.payload).toMatchObject({ simulate_failures: 0 });
     });
 
-    it('accepts explicit chunk_size and simulate_failures', () => {
+    it('accepts explicit simulate_failures', () => {
       const parsed = jobRequestSchema.parse({
         type: 'sales_report',
-        payload: {
-          from: '2026-05-01',
-          to: '2026-06-01',
-          chunk_size: 50,
-          simulate_failures: 2,
-        },
+        payload: { csv, simulate_failures: 2 },
       });
-      expect(parsed.payload).toMatchObject({
-        chunk_size: 50,
-        simulate_failures: 2,
-      });
+      expect(parsed.payload).toMatchObject({ simulate_failures: 2 });
     });
 
     it.each([
-      ['missing to', { from: '2026-05-01' }],
-      ['non-ISO from', { from: '05/01/2026', to: '2026-06-01' }],
-      [
-        'datetime instead of date',
-        { from: '2026-05-01T10:00:00Z', to: '2026-06-01' },
-      ],
-      [
-        'zero chunk_size',
-        { from: '2026-05-01', to: '2026-06-01', chunk_size: 0 },
-      ],
-      [
-        'fractional chunk_size',
-        { from: '2026-05-01', to: '2026-06-01', chunk_size: 1.5 },
-      ],
-      [
-        'negative simulate_failures',
-        { from: '2026-05-01', to: '2026-06-01', simulate_failures: -1 },
-      ],
+      ['missing csv', {}],
+      ['non-string csv', { csv: 42 }],
+      ['negative simulate_failures', { csv, simulate_failures: -1 }],
+      ['fractional simulate_failures', { csv, simulate_failures: 1.5 }],
+      ['non-numeric simulate_failures', { csv, simulate_failures: 'two' }],
+      ['removed from/to keys', { csv, from: '2026-05-01', to: '2026-06-01' }],
+      ['removed chunk_size key', { csv, chunk_size: 200 }],
     ])('rejects %s', (_name, payload) => {
       expect(
         jobRequestSchema.safeParse({ type: 'sales_report', payload }).success,

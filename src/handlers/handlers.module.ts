@@ -12,7 +12,7 @@ import { salesReport } from './sales-report';
       inject: [PG_POOL],
       useFactory: (pool: Pool): HandlerRegistry => ({
         catalog_import: catalogImport(pool),
-        sales_report: salesReport(pool),
+        sales_report: salesReport(),
       }),
     },
   ],

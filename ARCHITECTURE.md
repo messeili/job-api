@@ -52,7 +52,7 @@ CREATE TABLE api_keys (
 );
 ```
 
-Migration 002 adds fixtures: `products` (sku text PK, name, price_cents int, category text, stock int, updated_at) and `orders` (id, product_sku, quantity, unit_price_cents, category, ordered_at) — ~40 products and ~1000 orders spread over the last 60 days, seeded deterministically (no randomness at runtime).
+Migration 002 adds fixtures: `products` (sku text PK, name, price_cents int, category text, stock int, updated_at) — ~40 products for catalog_import to upsert into. Order data is not seeded: sales_report aggregates an uploaded CSV. Deterministic samples are committed for the demo and reviewers — `scripts/orders-sample.csv` (300 orders) and `scripts/products-sample.csv` (50 products for catalog_import).
 
 ## Queue operations (raw SQL via `pg`)
 
@@ -120,7 +120,7 @@ Auth: `X-API-Key` header; sha256 hash looked up in `api_keys`; `timingSafeEqual`
 
 | Endpoint | Behavior |
 |---|---|
-| `POST /jobs` | Body `{type, payload}` (+ optional `Idempotency-Key` header). Validate `type ∈ {catalog_import, sales_report}`; validate payload with the Zod schema for that type (discriminated union); reject > `MAX_PAYLOAD_BYTES` with 413; insert; `202 {id, status:'pending'}`. Idempotency-Key conflict → return the existing job, 202, same id. |
+| `POST /jobs` | Body `{type, payload}` (+ optional `Idempotency-Key` header). Validate `type ∈ {catalog_import, sales_report}`; validate payload with the Zod schema for that type (discriminated union); reject > `MAX_PAYLOAD_BYTES` with 413; insert; `202 {id, status:'pending'}`. Idempotency-Key conflict → return the existing job, 202, same id. Also accepts `multipart/form-data` (`type` + csv `file` upload, plus the optional `simulate_failures` demo hook for sales_report); the form is reshaped into the same `{type, payload}` and validated identically. Swagger documents only the form. |
 | `GET /jobs/:id` | `{id,type,status,progress,attempts,max_attempts,result,last_error,created_at,updated_at}`; 404 if unknown. |
 | `GET /jobs?status=&type=&limit=&cursor=` | Keyset pagination on `(created_at,id)` DESC; limit default 20 max 100; response `{items, next_cursor}`. |
 | `GET /stats` | `{by_status:{...}, by_type:{...}, oldest_pending_age_seconds}`. |
@@ -137,7 +137,7 @@ Payload: `{ csv: string, delimiter?: ',' }`. CSV header: `sku,name,price_cents,c
 
 ### sales_report
 
-Payload: `{ from: ISO date, to: ISO date, chunk_size?: 200, simulate_failures?: 0 }`. `from > to` → `NonRetryableError`. If `attempts <= simulate_failures` → throw `RetryableError('simulated transient failure')` — the retry demo hook. Aggregate orders in `[from,to]` in chunks: `total_orders`, `total_revenue_cents`, `avg_order_value_cents`, `by_category {orders, revenue_cents}`, `top_products` (top 5 by revenue). Progress per chunk. Result = the aggregate object.
+Payload: `{ csv: string, simulate_failures?: 0 }`. CSV header: `product_sku,quantity,unit_price_cents,category`. If `attempts <= simulate_failures` → throw `RetryableError('simulated transient failure')` — the retry demo hook. Parse; malformed header or empty file → `NonRetryableError`; invalid rows collected as `{line, error}` (same philosophy as catalog_import — they do not fail the job). Aggregate the valid rows: `total_orders`, `total_revenue_cents`, `avg_order_value_cents`, `by_category {orders, revenue_cents}`, `top_products` (top 5 by revenue, ties broken by sku). Progress reported per percent while walking rows. Result = the aggregate object + `failed_rows`.
 
 ## Deployment (docker compose, cold start, single command)
 
@@ -269,5 +269,5 @@ sequenceDiagram
 ## Test strategy (the suite is the deliverable's spine)
 
 - **Unit**: backoff math (inject RNG for determinism) · Zod schemas accept/reject tables · CSV row validation · error classification · auth guard.
-- **Integration (Testcontainers)**: THE MONEY TEST — insert 50 pending jobs, run 10 parallel claimers until drained, assert every job claimed exactly once and processed exactly once · retry path: failing job returns to pending with attempts+1 and run_at in the future · attempts exhaustion → failed · reaper requeues an expired lease · reaper dead-letters expired lease at max attempts · idempotency replay returns same id · catalog_import end-to-end incl. partial failures · sales_report end-to-end against seeded fixtures incl. simulate_failures.
+- **Integration (Testcontainers)**: THE MONEY TEST — insert 50 pending jobs, run 10 parallel claimers until drained, assert every job claimed exactly once and processed exactly once · retry path: failing job returns to pending with attempts+1 and run_at in the future · attempts exhaustion → failed · reaper requeues an expired lease · reaper dead-letters expired lease at max attempts · idempotency replay returns same id · catalog_import end-to-end incl. partial failures · sales_report end-to-end over an uploaded orders CSV incl. invalid rows and simulate_failures.
 - **E2E (Supertest)**: 401 without key · submit→poll to succeeded with worker running · list filters + cursor walk · 413 oversized payload · healthz.

@@ -19,10 +19,8 @@ interface SalesReportResult {
   avg_order_value_cents: number;
   by_category: Record<string, { orders: number; revenue_cents: number }>;
   top_products: { sku: string; orders: number; revenue_cents: number }[];
+  failed_rows: { line: number; error: string }[];
 }
-
-const ORDERS_IN_RANGE =
-  "ordered_at >= $1::date AND ordered_at < $2::date + interval '1 day'";
 
 describe('job handlers', () => {
   let container: StartedPostgreSqlContainer;
@@ -30,9 +28,6 @@ describe('job handlers', () => {
   let repo: JobsRepository;
   let config: AppConfig;
   let registry: HandlerRegistry;
-
-  const isoDaysAgo = (days: number) =>
-    new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
 
   beforeAll(async () => {
     container = await new PostgreSqlContainer('postgres:17-alpine').start();
@@ -55,7 +50,7 @@ describe('job handlers', () => {
     repo = new JobsRepository(pool, config);
     registry = {
       catalog_import: catalogImport(pool),
-      sales_report: salesReport(pool),
+      sales_report: salesReport(),
     };
   }, 120000);
 
@@ -229,90 +224,90 @@ describe('job handlers', () => {
   });
 
   describe('sales_report', () => {
-    async function expectedReport(
-      from: string,
-      to: string,
-    ): Promise<SalesReportResult> {
-      const totals = await pool.query<{ orders: number; revenue: string }>(
-        `SELECT count(*)::int AS orders,
-                coalesce(sum(quantity * unit_price_cents), 0)::text AS revenue
-         FROM orders WHERE ${ORDERS_IN_RANGE}`,
-        [from, to],
-      );
-      const byCategory = await pool.query<{
-        category: string;
-        orders: number;
-        revenue: string;
-      }>(
-        `SELECT category, count(*)::int AS orders,
-                sum(quantity * unit_price_cents)::text AS revenue
-         FROM orders WHERE ${ORDERS_IN_RANGE} GROUP BY category`,
-        [from, to],
-      );
-      const topProducts = await pool.query<{
-        sku: string;
-        orders: number;
-        revenue: string;
-      }>(
-        `SELECT product_sku AS sku, count(*)::int AS orders,
-                sum(quantity * unit_price_cents)::text AS revenue
-         FROM orders WHERE ${ORDERS_IN_RANGE}
-         GROUP BY product_sku
-         ORDER BY sum(quantity * unit_price_cents) DESC, product_sku
-         LIMIT 5`,
-        [from, to],
-      );
-      const orders = totals.rows[0].orders;
-      const revenue = Number(totals.rows[0].revenue);
-      return {
-        total_orders: orders,
-        total_revenue_cents: revenue,
-        avg_order_value_cents: orders === 0 ? 0 : Math.round(revenue / orders),
-        by_category: Object.fromEntries(
-          byCategory.rows.map((r) => [
-            r.category,
-            { orders: r.orders, revenue_cents: Number(r.revenue) },
-          ]),
-        ),
-        top_products: topProducts.rows.map((r) => ({
-          sku: r.sku,
-          orders: r.orders,
-          revenue_cents: Number(r.revenue),
-        })),
-      };
-    }
+    const header = 'product_sku,quantity,unit_price_cents,category';
+    const ordersCsv = [
+      header,
+      'ELEC-1,2,1000,electronics',
+      'ELEC-2,1,5000,electronics',
+      'HOME-1,3,1000,home',
+      'HOME-1,1,1000,home',
+      'BOOK-1,4,500,books',
+      'TOYS-1,1,100,toys',
+      'SPRT-1,1,50,sports',
+    ].join('\n');
+    // Hand-computed from ordersCsv: 7 orders, 13150 cents revenue. The
+    // BOOK-1/ELEC-1 revenue tie exercises the sku tie-break, the sixth
+    // sku (SPRT-1) exercises the top-5 cutoff.
+    const expected: SalesReportResult = {
+      total_orders: 7,
+      total_revenue_cents: 13150,
+      avg_order_value_cents: 1879,
+      by_category: {
+        electronics: { orders: 2, revenue_cents: 7000 },
+        home: { orders: 2, revenue_cents: 4000 },
+        books: { orders: 1, revenue_cents: 2000 },
+        toys: { orders: 1, revenue_cents: 100 },
+        sports: { orders: 1, revenue_cents: 50 },
+      },
+      top_products: [
+        { sku: 'ELEC-2', orders: 1, revenue_cents: 5000 },
+        { sku: 'HOME-1', orders: 2, revenue_cents: 4000 },
+        { sku: 'BOOK-1', orders: 1, revenue_cents: 2000 },
+        { sku: 'ELEC-1', orders: 1, revenue_cents: 2000 },
+        { sku: 'TOYS-1', orders: 1, revenue_cents: 100 },
+      ],
+      failed_rows: [],
+    };
 
-    it('aggregates seeded orders in chunks and matches a direct SQL rollup', async () => {
-      const from = isoDaysAgo(30);
-      const to = isoDaysAgo(0);
-      const expected = await expectedReport(from, to);
-      expect(expected.total_orders).toBeGreaterThan(100);
-
+    it('aggregates an uploaded orders csv with deterministic top products', async () => {
       const progress: number[] = [];
       const result = (await registry.sales_report(
-        makeJob('sales_report', {
-          from,
-          to,
-          chunk_size: 97,
-          simulate_failures: 0,
-        }),
+        makeJob('sales_report', { csv: ordersCsv, simulate_failures: 0 }),
         stubCtx(progress),
       )) as SalesReportResult;
 
       expect(result).toEqual(expected);
-      expect(progress.length).toBe(Math.ceil(expected.total_orders / 97));
+      expect(progress.length).toBeGreaterThan(1);
       expect(progress).toEqual([...progress].sort((a, b) => a - b));
       expect(progress[progress.length - 1]).toBe(100);
     });
 
-    it('returns an empty report for a range with no orders', async () => {
+    it('collects invalid rows without failing and excludes them from the aggregate', async () => {
+      const csv = [
+        header,
+        'ELEC-1,2,1000,electronics',
+        ',1,100,home',
+        'HOME-1,0,100,home',
+        'BOOK-1,1,500,books',
+      ].join('\n');
+
+      const result = (await registry.sales_report(
+        makeJob('sales_report', { csv, simulate_failures: 0 }),
+        stubCtx([]),
+      )) as SalesReportResult;
+
+      expect(result).toEqual({
+        total_orders: 2,
+        total_revenue_cents: 2500,
+        avg_order_value_cents: 1250,
+        by_category: {
+          electronics: { orders: 1, revenue_cents: 2000 },
+          books: { orders: 1, revenue_cents: 500 },
+        },
+        top_products: [
+          { sku: 'ELEC-1', orders: 1, revenue_cents: 2000 },
+          { sku: 'BOOK-1', orders: 1, revenue_cents: 500 },
+        ],
+        failed_rows: [
+          { line: 3, error: expect.stringContaining('product_sku') as string },
+          { line: 4, error: expect.stringContaining('quantity') as string },
+        ],
+      });
+    });
+
+    it('returns an empty report for a header-only csv', async () => {
       const result = await registry.sales_report(
-        makeJob('sales_report', {
-          from: '2000-01-01',
-          to: '2000-01-02',
-          chunk_size: 200,
-          simulate_failures: 0,
-        }),
+        makeJob('sales_report', { csv: header, simulate_failures: 0 }),
         stubCtx([]),
       );
 
@@ -322,40 +317,41 @@ describe('job handlers', () => {
         avg_order_value_cents: 0,
         by_category: {},
         top_products: [],
+        failed_rows: [],
       });
     });
 
     it('rejects a payload that fails schema validation as non-retryable', async () => {
       await expect(
         registry.sales_report(
-          makeJob('sales_report', { from: 'yesterday', to: 'today' }),
+          makeJob('sales_report', { simulate_failures: 2 }),
           stubCtx([]),
         ),
       ).rejects.toBeInstanceOf(NonRetryableError);
     });
 
-    it('rejects from > to as non-retryable', async () => {
-      await expect(
-        registry.sales_report(
-          makeJob('sales_report', {
-            from: '2026-07-04',
-            to: '2026-07-01',
-            chunk_size: 200,
-            simulate_failures: 0,
-          }),
-          stubCtx([]),
-        ),
-      ).rejects.toBeInstanceOf(NonRetryableError);
+    it('fails the job as non-retryable on a malformed header', async () => {
+      const id = await insertJob('sales_report', {
+        csv: 'not,an,orders,file\nELEC-1,1,100,electronics',
+      });
+
+      const worker = new WorkerService(repo, config, registry);
+      worker.start();
+      try {
+        const job = await until(async () => {
+          const j = await fetchJob(id);
+          return j.status === 'failed' ? j : null;
+        });
+        expect(job.attempts).toBe(1);
+        expect(job.last_error).toContain('malformed header');
+      } finally {
+        await worker.stop();
+      }
     });
 
     it('simulate_failures forces retryable failures until attempts exceed it', async () => {
-      const from = isoDaysAgo(10);
-      const to = isoDaysAgo(0);
-      const expected = await expectedReport(from, to);
       const id = await insertJob('sales_report', {
-        from,
-        to,
-        chunk_size: 200,
+        csv: ordersCsv,
         simulate_failures: 2,
       });
 

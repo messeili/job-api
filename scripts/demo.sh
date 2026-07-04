@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end demo against a running stack (docker compose up --build).
 # Shows: healthz, a catalog import with one bad row (partial failure),
-# a sales report that fails twice on purpose (attempts climb, then
-# succeeds), the job list, and queue stats.
+# a sales report over an uploaded orders CSV that fails twice on purpose
+# (attempts climb, then succeeds), the job list, and queue stats.
 #
 # Usage: ./scripts/demo.sh   [BASE_URL=http://localhost:3000] [API_KEY=dev-api-key]
 set -euo pipefail
@@ -55,22 +55,24 @@ echo "  submitted id=${import_id} — bad rows are reported, they do not fail th
 poll "${import_id}"
 
 echo
-echo "== sales_report with simulate_failures=2: attempts 1 and 2 throw a"
-echo "   retryable error, backoff requeues the job, attempt 3 succeeds"
-from=$(date -u -v-60d +%F 2>/dev/null || date -u -d '60 days ago' +%F)
-to=$(date -u +%F)
-report_id=$(jq -n --arg from "${from}" --arg to "${to}" \
-  '{type: "sales_report", payload: {from: $from, to: $to, simulate_failures: 2}}' | submit)
-echo "  submitted id=${report_id} window=${from}..${to}"
+echo "== sales_report as a multipart upload with simulate_failures=2:"
+echo "   attempts 1 and 2 throw a retryable error, backoff requeues the"
+echo "   job, attempt 3 succeeds"
+report_id=$(req -X POST "${BASE_URL}/jobs" \
+  -F type=sales_report -F simulate_failures=2 \
+  -F "file=@$(dirname "$0")/orders-sample.csv" | jq -r .id)
+echo "  submitted id=${report_id} — 300 orders uploaded from scripts/orders-sample.csv"
 poll "${report_id}"
 
 echo
 echo "== idempotency: same Idempotency-Key twice returns the same job"
 key="demo-$(date -u +%s)"
-first=$(jq -n '{type: "sales_report", payload: {from: "2026-01-01", to: "2026-01-02"}}' |
+orders='product_sku,quantity,unit_price_cents,category
+ELEC-001,1,2499,electronics'
+first=$(jq -n --arg csv "${orders}" '{type: "sales_report", payload: {csv: $csv}}' |
   req -X POST "${BASE_URL}/jobs" -H 'Content-Type: application/json' \
     -H "Idempotency-Key: ${key}" -d @- | jq -r .id)
-replay=$(jq -n '{type: "sales_report", payload: {from: "2026-01-01", to: "2026-01-02"}}' |
+replay=$(jq -n --arg csv "${orders}" '{type: "sales_report", payload: {csv: $csv}}' |
   req -X POST "${BASE_URL}/jobs" -H 'Content-Type: application/json' \
     -H "Idempotency-Key: ${key}" -d @- | jq -r .id)
 echo "  first=${first}"
