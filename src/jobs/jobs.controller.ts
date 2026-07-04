@@ -90,8 +90,10 @@ export class JobsController {
       'Body is {type, payload}; type is catalog_import or sales_report. ' +
       'An Idempotency-Key header makes retries return the original job.',
   })
+  // Must match @Headers('idempotency-key') exactly, or swagger renders the
+  // auto-detected required param next to this one.
   @ApiHeader({
-    name: 'Idempotency-Key',
+    name: 'idempotency-key',
     required: false,
     description:
       'Optional client-chosen key; a retry with the same key returns the original job.',
@@ -123,10 +125,10 @@ export class JobsController {
         },
       },
       sales_report: {
-        summary: 'Chunked aggregation; simulate_failures demos retries',
+        summary: 'Aggregate orders in a date range',
         value: {
           type: 'sales_report',
-          payload: { from: '2026-05-01', to: '2026-07-01', chunk_size: 200 },
+          payload: { from: '2026-05-01', to: '2026-07-01' },
         },
       },
     },

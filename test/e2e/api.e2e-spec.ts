@@ -127,8 +127,11 @@ describe('api (e2e)', () => {
     ]);
     expect(schema?.properties?.payload).toBeDefined();
 
-    const idem = submit.parameters?.find((p) => p.name === 'Idempotency-Key');
-    expect(idem?.required).toBe(false);
+    const idem = (submit.parameters ?? []).filter(
+      (p) => p.name.toLowerCase() === 'idempotency-key',
+    );
+    expect(idem).toHaveLength(1);
+    expect(idem[0].required).toBe(false);
 
     const list = doc.paths['/jobs'].get;
     const names = (list.parameters ?? []).map((p) => p.name);
