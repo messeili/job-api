@@ -9,16 +9,7 @@ Queue-backed background job API. Postgres is **both** the queue and the state st
 - **api** — HTTP interface (submit jobs, poll status, list, stats).
 - **worker** — claim loop(s) pulling jobs with `FOR UPDATE SKIP LOCKED`, plus a reaper recovering crashed workers.
 
-Job lifecycle:
-
-```
-pending ──claim──▶ running ──▶ succeeded (terminal)
-   ▲                  │
-   │                  ├──▶ failed (terminal)
-   └──retry/reaper────┘
-```
-
-Retryable errors requeue the job as `pending` with exponential backoff; a lease + reaper recover jobs whose worker crashed. `attempts` increments **at claim time**.
+Job lifecycle: `pending → running → succeeded | failed` — drawn in full under [Flow diagrams](#flow-diagrams). Retryable errors requeue the job as `pending` with exponential backoff; a lease + reaper recover jobs whose worker crashed. `attempts` increments **at claim time**.
 
 ## Schema (migration 001)
 
@@ -56,7 +47,7 @@ Migration 002 adds fixtures: `products` (sku text PK, name, price_cents int, cat
 
 ## Queue operations (raw SQL via `pg`)
 
-### Claim (verbatim — this exact statement)
+### Claim (the implementation uses exactly this statement)
 
 ```sql
 UPDATE jobs SET
@@ -72,12 +63,14 @@ WHERE id = (
 RETURNING *;
 ```
 
-### Progress (doubles as heartbeat — extends the lease)
+### Progress update (also the worker's heartbeat)
 
 ```sql
 UPDATE jobs SET progress=$2, lease_expires_at = now() + make_interval(secs=>$3),
 updated_at=now() WHERE id=$1 AND status='running';
 ```
+
+Handlers call `ctx.reportProgress(pct)` as they work — both CSV handlers call it at most once per percent of rows processed, so there is no timer and no fixed interval; the update rate follows the work itself. Every call also pushes `lease_expires_at` another `LEASE_SECONDS` (default 60s) into the future. That makes the progress write double as a liveness signal: a job that keeps reporting progress can never be reaped mid-work, while a worker that stalls or dies simply stops extending its lease and the reaper takes over.
 
 ### Failure handling
 
@@ -86,9 +79,9 @@ updated_at=now() WHERE id=$1 AND status='running';
 - `backoff(n) = min(RETRY_CAP_MS, RETRY_BASE_MS * 2^(n-1)) + random(0, RETRY_JITTER_MS)`.
 - Errors carry a class: `RetryableError` / `NonRetryableError`; unknown errors default to retryable.
 
-### Reaper (every REAPER_INTERVAL_MS) — TWO branches, in this order
+### Reaper (every REAPER_INTERVAL_MS) — two cases, in this order
 
-1. Dead-letter exhausted crashers:
+1. A job whose lease expired with no attempts left is failed for good:
 
 ```sql
 UPDATE jobs SET status='failed', lease_expires_at=NULL,
@@ -98,7 +91,7 @@ WHERE status='running' AND lease_expires_at < now()
   AND attempts >= max_attempts RETURNING id;
 ```
 
-2. Requeue the rest:
+2. Any other expired lease goes back to `pending` for another try:
 
 ```sql
 UPDATE jobs SET status='pending', lease_expires_at=NULL, updated_at=now()
@@ -106,9 +99,9 @@ WHERE status='running' AND lease_expires_at < now()
   AND attempts < max_attempts RETURNING id;
 ```
 
-Log every reaped id at warn level, tagged with which branch.
+Log every reaped id at warn level, tagged with which case applied.
 
-*Rationale:* a crashed worker throws no exception, so the handler-side "attempts exhausted → failed" transition never fires for crash-loops; the reaper is the only place it can live. Integration test required: expired lease + `attempts = max` → `failed`, not requeued.
+*Rationale:* a crashed worker throws no exception, so the handler-side "attempts exhausted → failed" transition never fires for a job whose worker keeps crashing; the reaper is the only place it can live. Integration test required: expired lease + `attempts = max` → `failed`, not requeued.
 
 ## Worker process
 
@@ -145,21 +138,33 @@ Payload: `{ csv: string, simulate_failures?: 0 }`. CSV header: `product_sku,quan
 
 ## Flow diagrams
 
+Pre-rendered to `docs/diagrams/*.svg` so no mermaid plugin is needed to view them; the mermaid source sits collapsed under each image (re-render with `npx -p @mermaid-js/mermaid-cli mmdc`).
+
 ### Job state machine
 
+<img src="docs/diagrams/job-state-machine.svg" alt="Job state machine" width="820">
+
+<details><summary>mermaid source</summary>
+
 ```mermaid
-%%{init: {'flowchart': {'defaultRenderer': 'elk', 'curve': 'linear'}}}%%
+%%{init: {'flowchart': {'curve': 'linear'}}}%%
 flowchart LR
-    C([POST /jobs]) -- "job created, run_at = now" --> P("&nbsp;<br/>pending<br/>&nbsp;")
-    P -- "a worker claims it (only when run_at has passed), lease starts" --> R("&nbsp;<br/>running<br/>&nbsp;")
-    R -- finished successfully --> S([succeeded])
-    R -- permanent error, or no retries left --> F([failed])
-    R -. "temporary error: run_at = now + backoff · crash: run_at unchanged" .-> P
+    C([POST /jobs]) -- job created --> P("&nbsp;<br/>pending<br/>&nbsp;")
+    P -- "claimed by one worker, lease starts" --> R("&nbsp;<br/>running<br/>&nbsp;")
+    R -- finished --> S([succeeded])
+    R -- "permanent error or no retries left" --> F([failed])
+    R -. "retryable error (after backoff) or crash (via reaper)" .-> P
 ```
+
+</details>
 
 A job waits in `pending` until exactly one worker claims it (`attempts+1`, lease started). From `running` there are three exits: it finishes and stores its result (`succeeded`); it hits a permanent error — or runs out of retries — and stops for good (`failed`); or something temporary goes wrong — a retryable error, or the worker dies and the reaper notices the expired lease — and it goes back to `pending` to be tried again after the backoff delay. `succeeded` and `failed` are final.
 
 ### Happy path — submit, heartbeat, complete
+
+<img src="docs/diagrams/happy-path.svg" alt="Happy path — submit, heartbeat, complete" width="640">
+
+<details><summary>mermaid source</summary>
 
 ```mermaid
 sequenceDiagram
@@ -188,9 +193,15 @@ sequenceDiagram
     A-->>C: {status: succeeded, result}
 ```
 
-The progress update **is** the heartbeat: one statement both reports progress and pushes the lease deadline forward, so a job that reports progress can never be reaped mid-work.
+</details>
+
+Note the inner loop: progress report and lease extension are one statement, as described under [Progress update](#progress-update-also-the-workers-heartbeat).
 
 ### Failure classification, backoff and jitter
+
+<img src="docs/diagrams/retry-backoff.svg" alt="Failure classification, backoff and jitter" width="760">
+
+<details><summary>mermaid source</summary>
 
 ```mermaid
 %%{init: {'flowchart': {'curve': 'linear'}}}%%
@@ -203,9 +214,15 @@ flowchart LR
     R -. reclaim, attempts+1 .-> T
 ```
 
-Unknown errors count as retryable. The wait is `min(RETRY_CAP_MS, RETRY_BASE_MS * 2^(attempts-1)) + random(0, RETRY_JITTER_MS)` — exponential growth, capped at 5 min, with jitter to break the thundering herd. Either terminal branch saves `last_error` and clears the lease.
+</details>
+
+Unknown errors count as retryable. The wait is `min(RETRY_CAP_MS, RETRY_BASE_MS * 2^(attempts-1)) + random(0, RETRY_JITTER_MS)` — exponential growth, capped at 5 min, with jitter to break the thundering herd. Both outcomes save `last_error` and clear the lease.
 
 ### Crash recovery — lease + reaper
+
+<img src="docs/diagrams/crash-recovery.svg" alt="Crash recovery — lease and reaper" width="640">
+
+<details><summary>mermaid source</summary>
 
 ```mermaid
 sequenceDiagram
@@ -219,13 +236,19 @@ sequenceDiagram
     Note over P: job stuck in running,<br/>lease_expires_at passes silently
 
     loop every REAPER_INTERVAL_MS
-        R->>P: 1) dead-letter — running, lease expired, attempts ≥ max → failed
+        R->>P: 1) fail for good — running, lease expired, attempts ≥ max → failed
         R->>P: 2) requeue — running, lease expired, attempts < max → pending (run_at unchanged)
-        P-->>R: reaped ids → logged at warn, tagged by branch
+        P-->>R: reaped ids → logged at warn, tagged by case
     end
 ```
 
+</details>
+
 ### POST /jobs — request path
+
+<img src="docs/diagrams/request-path.svg" alt="POST /jobs request path" width="820">
+
+<details><summary>mermaid source</summary>
 
 ```mermaid
 %%{init: {'flowchart': {'curve': 'linear'}}}%%
@@ -241,9 +264,15 @@ flowchart LR
     I -- no --> INS[insert pending] --> NEW[202 new id]
 ```
 
+</details>
+
 Auth = sha256 of `X-API-Key` looked up in `api_keys` with `timingSafeEqual`. Size gate = raw body vs `MAX_PAYLOAD_BYTES`. Valid = known type + that type's Zod schema. An idempotency replay returns the previously created job unchanged.
 
 ### Idempotent submission — why the Idempotency-Key exists
+
+<img src="docs/diagrams/idempotent-submission.svg" alt="Idempotent submission" width="640">
+
+<details><summary>mermaid source</summary>
 
 ```mermaid
 sequenceDiagram
@@ -264,10 +293,12 @@ sequenceDiagram
     A-->>C: 202 {id: J1} — same job, no duplicate work
 ```
 
+</details>
+
 `POST` is not naturally idempotent: a client that retries after a lost response would enqueue the same work twice (a catalog imported twice, a report billed twice). The client can opt out of that risk by sending an `Idempotency-Key` header — any string it picks that uniquely names the *logical* submission (a UUID minted before the first attempt, or a business key like `catalog-2026-07-04`). The key is stored in `jobs.idempotency_key` (UNIQUE); a replay hits the conflict and gets back the original job — same id, 202, no new row. The header is optional: without it every `POST` creates a fresh job. The no-op `ON CONFLICT … DO UPDATE … RETURNING *` makes create-or-replay a single atomic statement, so even concurrent duplicate submits all receive the same job.
 
 ## Test strategy (the suite is the deliverable's spine)
 
 - **Unit**: backoff math (inject RNG for determinism) · Zod schemas accept/reject tables · CSV row validation · error classification · auth guard.
-- **Integration (Testcontainers)**: THE MONEY TEST — insert 50 pending jobs, run 10 parallel claimers until drained, assert every job claimed exactly once and processed exactly once · retry path: failing job returns to pending with attempts+1 and run_at in the future · attempts exhaustion → failed · reaper requeues an expired lease · reaper dead-letters expired lease at max attempts · idempotency replay returns same id · catalog_import end-to-end incl. partial failures · sales_report end-to-end over an uploaded orders CSV incl. invalid rows and simulate_failures.
+- **Integration (Testcontainers)**: the core guarantee test — insert 50 pending jobs, run 10 parallel claimers until drained, assert every job claimed exactly once and processed exactly once · retry path: failing job returns to pending with attempts+1 and run_at in the future · attempts exhaustion → failed · reaper requeues an expired lease · reaper permanently fails an expired lease at max attempts · idempotency replay returns same id · catalog_import end-to-end incl. partial failures · sales_report end-to-end over an uploaded orders CSV incl. invalid rows and simulate_failures.
 - **E2E (Supertest)**: 401 without key · submit→poll to succeeded with worker running · list filters + cursor walk · 413 oversized payload · healthz.

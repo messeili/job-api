@@ -136,5 +136,6 @@ src/
   handlers/   catalog_import, sales_report
 migrations/   plain SQL, run in filename order
 scripts/      demo.sh, products-sample.csv, orders-sample.csv
+docs/         diagrams/ — flow charts pre-rendered to svg (no plugin needed)
 test/         unit / integration / e2e
 ```
