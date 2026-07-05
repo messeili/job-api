@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { Pool } from 'pg';
+import { FIND_API_KEY_BY_HASH } from '../queries/auth.queries';
 import { PG_POOL } from '../db/db.module';
 
 @Injectable()
@@ -22,7 +23,7 @@ export class ApiKeyGuard implements CanActivate {
     }
     const hash = createHash('sha256').update(key).digest('hex');
     const { rows } = await this.pool.query<{ key_hash: string }>(
-      'SELECT key_hash FROM api_keys WHERE key_hash = $1',
+      FIND_API_KEY_BY_HASH,
       [hash],
     );
     const stored = rows[0]?.key_hash;

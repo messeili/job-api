@@ -3,6 +3,21 @@ import { Pool } from 'pg';
 import { APP_CONFIG } from '../config/config';
 import type { AppConfig } from '../config/config';
 import { PG_POOL } from '../db/db.module';
+import {
+  CHECKPOINT_JOB,
+  CLAIM_JOB,
+  COMPLETE_JOB,
+  FAIL_JOB,
+  FAIL_JOB_FINAL,
+  FIND_JOB_BY_ID,
+  INSERT_JOB,
+  JOB_STATS_BY_STATUS,
+  JOB_STATS_BY_TYPE,
+  JOB_STATS_OLDEST_PENDING,
+  LIST_JOBS,
+  REAP_DEAD_LETTER,
+  REAP_REQUEUE,
+} from '../queries/jobs.queries';
 import { backoffMs } from './backoff';
 import { isRetryable } from './errors';
 
@@ -51,27 +66,17 @@ export class JobsRepository {
     idempotencyKey: string | null;
     maxAttempts: number;
   }): Promise<Job> {
-    const { rows } = await this.pool.query<Job>(
-      `INSERT INTO jobs (type, payload, idempotency_key, max_attempts)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (idempotency_key)
-         DO UPDATE SET idempotency_key = EXCLUDED.idempotency_key
-       RETURNING *`,
-      [
-        input.type,
-        JSON.stringify(input.payload),
-        input.idempotencyKey,
-        input.maxAttempts,
-      ],
-    );
+    const { rows } = await this.pool.query<Job>(INSERT_JOB, [
+      input.type,
+      JSON.stringify(input.payload),
+      input.idempotencyKey,
+      input.maxAttempts,
+    ]);
     return rows[0];
   }
 
   async findById(id: string): Promise<Job | null> {
-    const { rows } = await this.pool.query<Job>(
-      'SELECT * FROM jobs WHERE id = $1',
-      [id],
-    );
+    const { rows } = await this.pool.query<Job>(FIND_JOB_BY_ID, [id]);
     return rows[0] ?? null;
   }
 
@@ -85,12 +90,7 @@ export class JobsRepository {
     before?: { createdAt: string; id: string };
   }): Promise<ListPage> {
     const { rows } = await this.pool.query<Job & { created_at_text: string }>(
-      `SELECT *, created_at::text AS created_at_text FROM jobs
-       WHERE ($1::text IS NULL OR status = $1)
-         AND ($2::text IS NULL OR type = $2)
-         AND ($3::timestamptz IS NULL OR (created_at, id) < ($3::timestamptz, $4::uuid))
-       ORDER BY created_at DESC, id DESC
-       LIMIT $5`,
+      LIST_JOBS,
       [
         opts.status ?? null,
         opts.type ?? null,
@@ -113,15 +113,10 @@ export class JobsRepository {
   async stats(): Promise<JobStats> {
     const [byStatus, byType, oldest] = await Promise.all([
       this.pool.query<{ status: Job['status']; n: number }>(
-        'SELECT status, count(*)::int AS n FROM jobs GROUP BY status',
+        JOB_STATS_BY_STATUS,
       ),
-      this.pool.query<{ type: string; n: number }>(
-        'SELECT type, count(*)::int AS n FROM jobs GROUP BY type',
-      ),
-      this.pool.query<{ age: number | null }>(
-        `SELECT floor(extract(epoch FROM now() - min(created_at)))::int AS age
-         FROM jobs WHERE status = 'pending'`,
-      ),
+      this.pool.query<{ type: string; n: number }>(JOB_STATS_BY_TYPE),
+      this.pool.query<{ age: number | null }>(JOB_STATS_OLDEST_PENDING),
     ]);
     const by_status: JobStats['by_status'] = {
       pending: 0,
@@ -140,30 +135,12 @@ export class JobsRepository {
   }
 
   async claim(leaseSeconds: number): Promise<Job | null> {
-    const { rows } = await this.pool.query<Job>(
-      `UPDATE jobs SET
-         status = 'running', attempts = attempts + 1,
-         lease_expires_at = now() + make_interval(secs => $1), updated_at = now()
-       WHERE id = (
-         SELECT id FROM jobs
-         WHERE status = 'pending' AND run_at <= now()
-         ORDER BY created_at
-         LIMIT 1
-         FOR UPDATE SKIP LOCKED
-       )
-       RETURNING *`,
-      [leaseSeconds],
-    );
+    const { rows } = await this.pool.query<Job>(CLAIM_JOB, [leaseSeconds]);
     return rows[0] ?? null;
   }
 
   async complete(id: string, result: unknown): Promise<void> {
-    await this.pool.query(
-      `UPDATE jobs SET status = 'succeeded', result = $2,
-         lease_expires_at = NULL, updated_at = now()
-       WHERE id = $1 AND status = 'running'`,
-      [id, JSON.stringify(result)],
-    );
+    await this.pool.query(COMPLETE_JOB, [id, JSON.stringify(result)]);
   }
 
   // The bookmark write doubles as the heartbeat: saving how far the job
@@ -175,49 +152,29 @@ export class JobsRepository {
     total: number,
     leaseSeconds: number,
   ): Promise<void> {
-    await this.pool.query(
-      `UPDATE jobs SET checkpoint = $2, total = $3,
-         lease_expires_at = now() + make_interval(secs => $4), updated_at = now()
-       WHERE id = $1 AND status = 'running'`,
-      [id, done, total, leaseSeconds],
-    );
+    await this.pool.query(CHECKPOINT_JOB, [id, done, total, leaseSeconds]);
   }
 
   async fail(job: Job, error: unknown): Promise<void> {
     const message = error instanceof Error ? error.message : String(error);
     if (isRetryable(error) && job.attempts < job.max_attempts) {
-      await this.pool.query(
-        `UPDATE jobs SET status = 'pending',
-           run_at = now() + make_interval(secs => $2),
-           lease_expires_at = NULL, last_error = $3, updated_at = now()
-         WHERE id = $1 AND status = 'running'`,
-        [job.id, backoffMs(job.attempts, this.config) / 1000, message],
-      );
+      await this.pool.query(FAIL_JOB, [
+        job.id,
+        backoffMs(job.attempts, this.config) / 1000,
+        message,
+      ]);
       return;
     }
-    await this.pool.query(
-      `UPDATE jobs SET status = 'failed', lease_expires_at = NULL,
-         last_error = $2, updated_at = now()
-       WHERE id = $1 AND status = 'running'`,
-      [job.id, message],
-    );
+    await this.pool.query(FAIL_JOB_FINAL, [job.id, message]);
   }
 
   // Dead-letter before requeue: a crashed worker never runs its error
   // handler, so this is the only place a crash-looping job can exhaust.
   async reap(): Promise<{ deadLettered: string[]; requeued: string[] }> {
     const deadLettered = await this.pool.query<{ id: string }>(
-      `UPDATE jobs SET status = 'failed', lease_expires_at = NULL,
-         last_error = 'lease expired after max attempts (worker crash suspected)',
-         updated_at = now()
-       WHERE status = 'running' AND lease_expires_at < now()
-         AND attempts >= max_attempts RETURNING id`,
+      REAP_DEAD_LETTER,
     );
-    const requeued = await this.pool.query<{ id: string }>(
-      `UPDATE jobs SET status = 'pending', lease_expires_at = NULL, updated_at = now()
-       WHERE status = 'running' AND lease_expires_at < now()
-         AND attempts < max_attempts RETURNING id`,
-    );
+    const requeued = await this.pool.query<{ id: string }>(REAP_REQUEUE);
     return {
       deadLettered: deadLettered.rows.map((r) => r.id),
       requeued: requeued.rows.map((r) => r.id),

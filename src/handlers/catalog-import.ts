@@ -2,6 +2,7 @@ import { Pool } from 'pg';
 import { z } from 'zod';
 import type { AppConfig } from '../config/config';
 import { catalogImportSchema } from '../jobs/payloads';
+import { UPSERT_PRODUCT } from '../queries/catalog-import.queries';
 import { NonRetryableError } from '../queue/errors';
 import type { JobHandler } from './registry';
 
@@ -85,15 +86,13 @@ export function catalogImport(pool: Pool, config: AppConfig): JobHandler {
     // the bookmark is only ever written after those rows.
     let done = Math.min(job.checkpoint, rows.length);
     for (const row of rows.slice(done)) {
-      await pool.query(
-        `INSERT INTO products (sku, name, price_cents, category, stock, updated_at)
-         VALUES ($1, $2, $3, $4, $5, now())
-         ON CONFLICT (sku) DO UPDATE SET
-           name = EXCLUDED.name, price_cents = EXCLUDED.price_cents,
-           category = EXCLUDED.category, stock = EXCLUDED.stock,
-           updated_at = now()`,
-        [row.sku, row.name, row.price_cents, row.category, row.stock],
-      );
+      await pool.query(UPSERT_PRODUCT, [
+        row.sku,
+        row.name,
+        row.price_cents,
+        row.category,
+        row.stock,
+      ]);
       done++;
       if (done % config.CHECKPOINT_EVERY_ROWS === 0 || done === rows.length) {
         await ctx.checkpoint(done, rows.length);

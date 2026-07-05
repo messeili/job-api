@@ -4,28 +4,26 @@ import { join } from 'node:path';
 import { Client } from 'pg';
 import { loadConfig } from '../config/config';
 import { createLogger } from '../config/logger';
+import {
+  CREATE_MIGRATIONS_TABLE,
+  IS_MIGRATION_APPLIED,
+  RECORD_MIGRATION,
+  SEED_DEMO_API_KEY,
+} from '../queries/migrations.queries';
 
 const MIGRATIONS_DIR = join(__dirname, '..', '..', 'migrations');
 
 const logger = createLogger('migrate');
 
 export async function runMigrations(client: Client): Promise<void> {
-  await client.query(
-    `CREATE TABLE IF NOT EXISTS schema_migrations (
-       name text PRIMARY KEY,
-       applied_at timestamptz NOT NULL DEFAULT now()
-     )`,
-  );
+  await client.query(CREATE_MIGRATIONS_TABLE);
 
   const files = readdirSync(MIGRATIONS_DIR)
     .filter((f) => f.endsWith('.sql'))
     .sort();
 
   for (const file of files) {
-    const { rowCount } = await client.query(
-      'SELECT 1 FROM schema_migrations WHERE name = $1',
-      [file],
-    );
+    const { rowCount } = await client.query(IS_MIGRATION_APPLIED, [file]);
     if (rowCount) {
       logger.info({ file }, 'migration already applied');
       continue;
@@ -34,9 +32,7 @@ export async function runMigrations(client: Client): Promise<void> {
     await client.query('BEGIN');
     try {
       await client.query(sql);
-      await client.query('INSERT INTO schema_migrations (name) VALUES ($1)', [
-        file,
-      ]);
+      await client.query(RECORD_MIGRATION, [file]);
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
@@ -51,11 +47,7 @@ export async function seedApiKey(
   apiKey: string,
 ): Promise<void> {
   const keyHash = createHash('sha256').update(apiKey).digest('hex');
-  await client.query(
-    `INSERT INTO api_keys (name, key_hash) VALUES ('demo', $1)
-     ON CONFLICT (key_hash) DO NOTHING`,
-    [keyHash],
-  );
+  await client.query(SEED_DEMO_API_KEY, [keyHash]);
   logger.info('demo api key seeded');
 }
 

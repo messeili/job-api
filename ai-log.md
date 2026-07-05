@@ -39,6 +39,11 @@ went a different way than it suggested.
   versions were nested and confusing, so I rejected them and pushed through
   several rounds — flat layout, straight arrows, plain labels — until someone
   new to the system could follow them.
+- **SQL placement.** The AI suggested keeping simple queries inlined and using
+  domain-specific query modules next to each file. I wanted all SQL in one
+  place, so I had it move every production query into a single `src/queries/`
+  directory. Test helpers stayed inline because they read better next to their
+  assertions.
 
 ## One decision where I went against the AI
 
