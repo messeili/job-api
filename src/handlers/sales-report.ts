@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { AppConfig } from '../config/config';
 import { salesReportSchema } from '../jobs/payloads';
 import { NonRetryableError, RetryableError } from '../queue/errors';
+import { parseCsv } from './csv-parser';
 import type { JobHandler } from './registry';
 
 const HEADER = ['product_sku', 'quantity', 'unit_price_cents', 'category'];
@@ -32,42 +33,7 @@ export interface ParsedOrders {
 }
 
 export function parseOrdersCsv(csv: string): ParsedOrders {
-  const lines = csv.split(/\r?\n/);
-  const header = lines[0]?.trim();
-  if (!header) throw new NonRetryableError('empty csv');
-  if (header !== HEADER.join(',')) {
-    throw new NonRetryableError(
-      `malformed header: expected ${HEADER.join(',')}`,
-    );
-  }
-
-  const parsed: ParsedOrders = { rows: [], failed_rows: [] };
-  for (let i = 1; i < lines.length; i++) {
-    if (!lines[i].trim()) continue;
-    const line = i + 1;
-    const cells = lines[i].split(',');
-    if (cells.length !== HEADER.length) {
-      parsed.failed_rows.push({
-        line,
-        error: `expected ${HEADER.length} columns, got ${cells.length}`,
-      });
-      continue;
-    }
-    const row = rowSchema.safeParse(
-      Object.fromEntries(HEADER.map((name, col) => [name, cells[col].trim()])),
-    );
-    if (row.success) {
-      parsed.rows.push(row.data);
-    } else {
-      parsed.failed_rows.push({
-        line,
-        error: row.error.issues
-          .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
-          .join('; '),
-      });
-    }
-  }
-  return parsed;
+  return parseCsv({ csv, header: HEADER, delimiter: ',', rowSchema });
 }
 
 interface Bucket {

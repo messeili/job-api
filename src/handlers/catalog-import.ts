@@ -4,6 +4,7 @@ import type { AppConfig } from '../config/config';
 import { catalogImportSchema } from '../jobs/payloads';
 import { UPSERT_PRODUCT } from '../queries/catalog-import.queries';
 import { NonRetryableError } from '../queue/errors';
+import { parseCsv } from './csv-parser';
 import type { JobHandler } from './registry';
 
 const HEADER = ['sku', 'name', 'price_cents', 'category', 'stock'];
@@ -30,42 +31,7 @@ export interface ParsedCatalog {
 }
 
 export function parseCatalogCsv(csv: string, delimiter: string): ParsedCatalog {
-  const lines = csv.split(/\r?\n/);
-  const header = lines[0]?.trim();
-  if (!header) throw new NonRetryableError('empty csv');
-  if (header.split(delimiter).join(',') !== HEADER.join(',')) {
-    throw new NonRetryableError(
-      `malformed header: expected ${HEADER.join(delimiter)}`,
-    );
-  }
-
-  const parsed: ParsedCatalog = { rows: [], failed_rows: [] };
-  for (let i = 1; i < lines.length; i++) {
-    if (!lines[i].trim()) continue;
-    const line = i + 1;
-    const cells = lines[i].split(delimiter);
-    if (cells.length !== HEADER.length) {
-      parsed.failed_rows.push({
-        line,
-        error: `expected ${HEADER.length} columns, got ${cells.length}`,
-      });
-      continue;
-    }
-    const row = rowSchema.safeParse(
-      Object.fromEntries(HEADER.map((name, col) => [name, cells[col].trim()])),
-    );
-    if (row.success) {
-      parsed.rows.push(row.data);
-    } else {
-      parsed.failed_rows.push({
-        line,
-        error: row.error.issues
-          .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
-          .join('; '),
-      });
-    }
-  }
-  return parsed;
+  return parseCsv({ csv, header: HEADER, delimiter, rowSchema });
 }
 
 export function catalogImport(pool: Pool, config: AppConfig): JobHandler {
