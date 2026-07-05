@@ -100,7 +100,8 @@ Compose reads that file as-is, so a fresh clone needs zero manual steps.
 Knobs: `WORKER_CONCURRENCY`, `POLL_INTERVAL_MS`, `LEASE_SECONDS`,
 `REAPER_INTERVAL_MS`, retry backoff (`RETRY_BASE_MS`, `RETRY_CAP_MS`,
 `RETRY_JITTER_MS`), `MAX_ATTEMPTS`, `MAX_PAYLOAD_BYTES`,
-`CHECKPOINT_EVERY_ROWS`.
+`CHECKPOINT_EVERY_ROWS` — each explained in plain words in
+[ARCHITECTURE.md](ARCHITECTURE.md#configuration-environment-variables).
 
 ## Tests
 

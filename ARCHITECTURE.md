@@ -144,6 +144,26 @@ Payload: `{ csv: string, simulate_failures?: 0 }`. CSV header: `product_sku,quan
 
 `postgres` (healthcheck `pg_isready`) → `migrate` (one-shot, runs SQL files in order + seeds demo API key, `restart: "no"`, depends_on postgres healthy) → `api` and `worker` (same image, different command, depends_on migrate `service_completed_successfully`). Worker service: **no `container_name`, no host ports** (must survive `--scale worker=3`). API publishes 3000. `.env.example` committed; compose reads it; sane defaults so `docker compose up --build` works from a fresh clone with zero manual steps.
 
+## Configuration (environment variables)
+
+Every variable has a working default (see `.env.example`); nothing is required to start.
+
+| Variable | Default | What it does, in plain words |
+|---|---|---|
+| `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/jobs` | Where Postgres lives. Both the API and the worker connect here. |
+| `PORT` | `3000` | The port the HTTP API listens on. |
+| `API_KEY` | `dev-api-key` | The demo key clients send in the `X-API-Key` header. The migrate step stores its sha256 hash in `api_keys`; the plain key is never saved. |
+| `WORKER_CONCURRENCY` | `5` | How many jobs one worker process runs at the same time (it starts this many claim loops). |
+| `POLL_INTERVAL_MS` | `1000` | When the queue is empty, how long a claim loop sleeps before asking for work again. Lower = faster pickup, more idle queries. |
+| `LEASE_SECONDS` | `60` | How long a claimed job is considered "owned" by its worker. Every checkpoint renews the lease; if it runs out, the reaper assumes the worker crashed. |
+| `REAPER_INTERVAL_MS` | `30000` | How often the reaper scans for jobs whose lease has run out, to fail or requeue them. |
+| `RETRY_BASE_MS` | `3000` | The wait before the first retry. Each following retry waits twice as long (3s, 6s, 12s, …). |
+| `RETRY_CAP_MS` | `300000` | The ceiling on that doubling — no retry ever waits more than this (5 minutes). |
+| `RETRY_JITTER_MS` | `1000` | A random 0–1s added to every retry wait, so many failed jobs don't all wake up at the same instant. |
+| `MAX_ATTEMPTS` | `5` | Total tries a job gets (first run included) before it is failed for good. |
+| `MAX_PAYLOAD_BYTES` | `1048576` | The biggest request body / uploaded CSV accepted (1 MiB ≈ 20k rows). Bigger gets a 413. |
+| `CHECKPOINT_EVERY_ROWS` | `25` | How many rows a handler processes between bookmark saves. Each save also renews the lease, so keep it small enough that N rows always finish well inside `LEASE_SECONDS`. |
+
 ## Flow diagrams
 
 Pre-rendered to `docs/diagrams/*.svg` so no mermaid plugin is needed to view them; the mermaid source sits collapsed under each image (re-render with `npx -p @mermaid-js/mermaid-cli mmdc`).
