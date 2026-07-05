@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import { z } from 'zod';
+import type { AppConfig } from '../config/config';
 import { catalogImportSchema } from '../jobs/payloads';
 import { NonRetryableError } from '../queue/errors';
 import type { JobHandler } from './registry';
@@ -66,7 +67,7 @@ export function parseCatalogCsv(csv: string, delimiter: string): ParsedCatalog {
   return parsed;
 }
 
-export function catalogImport(pool: Pool): JobHandler {
+export function catalogImport(pool: Pool, config: AppConfig): JobHandler {
   return async (job, ctx) => {
     const payload = catalogImportSchema.safeParse(job.payload);
     if (!payload.success) {
@@ -78,12 +79,12 @@ export function catalogImport(pool: Pool): JobHandler {
       payload.data.csv,
       payload.data.delimiter,
     );
-    const total = rows.length + failed_rows.length;
 
-    // Failed rows count as processed too — only valid rows need an upsert.
-    let processed = failed_rows.length;
-    let reported = -1;
-    for (const row of rows) {
+    // The checkpoint counts upserted rows: a retry re-parses the same
+    // payload csv and skips rows an earlier attempt already committed —
+    // the bookmark is only ever written after those rows.
+    let done = Math.min(job.checkpoint, rows.length);
+    for (const row of rows.slice(done)) {
       await pool.query(
         `INSERT INTO products (sku, name, price_cents, category, stock, updated_at)
          VALUES ($1, $2, $3, $4, $5, now())
@@ -93,17 +94,18 @@ export function catalogImport(pool: Pool): JobHandler {
            updated_at = now()`,
         [row.sku, row.name, row.price_cents, row.category, row.stock],
       );
-      processed++;
-      const pct = Math.floor((processed / total) * 100);
-      // One DB update per percent, not per row.
-      if (pct !== reported) {
-        reported = pct;
-        await ctx.reportProgress(pct);
+      done++;
+      if (done % config.CHECKPOINT_EVERY_ROWS === 0 || done === rows.length) {
+        await ctx.checkpoint(done, rows.length);
       }
     }
     if (failed_rows.length > 0) {
       ctx.logger.warn({ failed_rows }, 'catalog rows rejected');
     }
-    return { rows_total: total, imported: rows.length, failed_rows };
+    return {
+      rows_total: rows.length + failed_rows.length,
+      imported: rows.length,
+      failed_rows,
+    };
   };
 }

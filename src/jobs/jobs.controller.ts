@@ -85,12 +85,20 @@ function fromForm(body: unknown, file?: { buffer: Buffer }): unknown {
   return { type: form.type, payload };
 }
 
+// progress is not stored — it is computed from the checkpoint bookmark
+// and the total the worker reported. A finished job is always 100%.
+function progressOf(job: Job): number {
+  if (job.status === 'succeeded') return 100;
+  if (!job.total) return 0;
+  return Math.min(100, Math.floor((job.checkpoint / job.total) * 100));
+}
+
 function toJobView(job: Job) {
   return {
     id: job.id,
     type: job.type,
     status: job.status,
-    progress: job.progress,
+    progress: progressOf(job),
     attempts: job.attempts,
     max_attempts: job.max_attempts,
     result: job.result,

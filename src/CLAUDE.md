@@ -32,7 +32,8 @@ migrations/*.sql, scripts/demo.sh, test/{unit,integration,e2e}
 DATABASE_URL, PORT=3000, API_KEY (demo key, seeded hashed at migrate),
 WORKER_CONCURRENCY=5, POLL_INTERVAL_MS=1000, LEASE_SECONDS=60,
 REAPER_INTERVAL_MS=30000, RETRY_BASE_MS=3000, RETRY_CAP_MS=300000,
-RETRY_JITTER_MS=1000, MAX_ATTEMPTS=5, MAX_PAYLOAD_BYTES=1048576
+RETRY_JITTER_MS=1000, MAX_ATTEMPTS=5, MAX_PAYLOAD_BYTES=1048576,
+CHECKPOINT_EVERY_ROWS=25
 
 ## Code style — write like the repo owner
 - Comments explain WHY, never WHAT. Clear code gets no comment.

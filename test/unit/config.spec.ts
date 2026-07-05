@@ -16,6 +16,7 @@ describe('loadConfig', () => {
       RETRY_JITTER_MS: 1000,
       MAX_ATTEMPTS: 5,
       MAX_PAYLOAD_BYTES: 1048576,
+      CHECKPOINT_EVERY_ROWS: 25,
     });
   });
 
@@ -43,6 +44,13 @@ describe('loadConfig', () => {
   it('rejects non-positive concurrency and payload limits', () => {
     expect(() => loadConfig({ WORKER_CONCURRENCY: '0' })).toThrow();
     expect(() => loadConfig({ MAX_PAYLOAD_BYTES: '-1' })).toThrow();
+  });
+
+  it('reads CHECKPOINT_EVERY_ROWS and rejects zero', () => {
+    expect(
+      loadConfig({ CHECKPOINT_EVERY_ROWS: '200' }).CHECKPOINT_EVERY_ROWS,
+    ).toBe(200);
+    expect(() => loadConfig({ CHECKPOINT_EVERY_ROWS: '0' })).toThrow();
   });
 
   it('ignores unrelated env vars', () => {

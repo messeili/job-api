@@ -114,16 +114,27 @@ describe('queue core', () => {
     expect(await repo.claim(60)).toBeNull();
   });
 
-  it('complete moves running to succeeded with result and full progress', async () => {
+  it('complete moves running to succeeded with the result', async () => {
     const { id } = await insertJob();
     await repo.claim(60);
     await repo.complete(id, { rows: 3 });
 
     const job = await fetchJob(id);
     expect(job.status).toBe('succeeded');
-    expect(job.progress).toBe(100);
     expect(job.result).toEqual({ rows: 3 });
     expect(job.lease_expires_at).toBeNull();
+  });
+
+  it('a retryable failure keeps the checkpoint so a retry can resume', async () => {
+    const { id } = await insertJob();
+    const job = (await repo.claim(60))!;
+    await repo.checkpoint(id, 500, 1000, 60);
+    await repo.fail(job, new RetryableError('flaky'));
+
+    const failed = await fetchJob(id);
+    expect(failed.status).toBe('pending');
+    expect(failed.checkpoint).toBe(500);
+    expect(failed.total).toBe(1000);
   });
 
   it('retryable failure requeues with attempts kept and future run_at', async () => {

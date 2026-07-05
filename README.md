@@ -84,7 +84,9 @@ Job types:
 
 - **catalog_import** — `{csv, delimiter?}`, header
   `sku,name,price_cents,category,stock`. Upserts valid rows into `products`;
-  invalid rows come back as `{line, error}` in the result.
+  invalid rows come back as `{line, error}` in the result. Saves a resume
+  bookmark every `CHECKPOINT_EVERY_ROWS` rows, so a retry continues where
+  the last attempt stopped instead of redoing the whole file.
 - **sales_report** — `{csv, simulate_failures?}`, header
   `product_sku,quantity,unit_price_cents,category`. Aggregates the uploaded
   orders (totals, by-category, top products); invalid rows are reported like
@@ -97,7 +99,8 @@ Every variable has a working default; see [.env.example](.env.example).
 Compose reads that file as-is, so a fresh clone needs zero manual steps.
 Knobs: `WORKER_CONCURRENCY`, `POLL_INTERVAL_MS`, `LEASE_SECONDS`,
 `REAPER_INTERVAL_MS`, retry backoff (`RETRY_BASE_MS`, `RETRY_CAP_MS`,
-`RETRY_JITTER_MS`), `MAX_ATTEMPTS`, `MAX_PAYLOAD_BYTES`.
+`RETRY_JITTER_MS`), `MAX_ATTEMPTS`, `MAX_PAYLOAD_BYTES`,
+`CHECKPOINT_EVERY_ROWS`.
 
 ## Tests
 

@@ -24,7 +24,8 @@ CREATE TABLE jobs (
   max_attempts int NOT NULL DEFAULT 5,
   run_at timestamptz NOT NULL DEFAULT now(),
   lease_expires_at timestamptz,
-  progress int NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+  checkpoint int NOT NULL DEFAULT 0 CHECK (checkpoint >= 0),
+  total int CHECK (total >= 0),
   result jsonb,
   last_error text,
   idempotency_key text UNIQUE,
@@ -63,18 +64,23 @@ WHERE id = (
 RETURNING *;
 ```
 
-### Progress update (also the worker's heartbeat)
+### Checkpoint (resume bookmark + heartbeat + progress)
 
 ```sql
-UPDATE jobs SET progress=$2, lease_expires_at = now() + make_interval(secs=>$3),
+UPDATE jobs SET checkpoint=$2, total=$3,
+lease_expires_at = now() + make_interval(secs=>$4),
 updated_at=now() WHERE id=$1 AND status='running';
 ```
 
-Handlers call `ctx.reportProgress(pct)` as they work — both CSV handlers call it at most once per percent of rows processed, so there is no timer and no fixed interval; the update rate follows the work itself. Every call also pushes `lease_expires_at` another `LEASE_SECONDS` (default 60s) into the future. That makes the progress write double as a liveness signal: a job that keeps reporting progress can never be reaped mid-work, while a worker that stalls or dies simply stops extending its lease and the reaper takes over.
+One statement carries three jobs:
+
+- **Bookmark.** `checkpoint` = rows done, `total` = rows to do. Handlers call `ctx.checkpoint(done, total)` every `CHECKPOINT_EVERY_ROWS` rows (default 25, configurable) and once at the end. The bookmark is written only *after* those rows are committed, and it survives a requeue — so a retry of catalog_import skips straight to the first unwritten row instead of redoing the whole file.
+- **Heartbeat.** Every call pushes `lease_expires_at` another `LEASE_SECONDS` (default 60s) into the future. A job that keeps checkpointing can never be reaped mid-work; a worker that stalls or dies stops renewing and the reaper takes over. `CHECKPOINT_EVERY_ROWS` just has to be small enough that N rows always finish well inside the lease.
+- **Progress.** Percent is not stored; the API computes it as `checkpoint / total` (100 once succeeded), so `GET /jobs/:id` still returns a `progress` field.
 
 ### Failure handling
 
-- **Retryable** failure: `status='pending'`, `run_at = now() + backoff(attempts)`, `lease_expires_at=NULL`, `last_error=$err` — only while `attempts < max_attempts`, otherwise `status='failed'`.
+- **Retryable** failure: `status='pending'`, `run_at = now() + backoff(attempts)`, `lease_expires_at=NULL`, `last_error=$err` — only while `attempts < max_attempts`, otherwise `status='failed'`. The checkpoint is deliberately kept, so the retry can resume.
 - **Non-retryable**: `status='failed'` immediately.
 - `backoff(n) = min(RETRY_CAP_MS, RETRY_BASE_MS * 2^(n-1)) + random(0, RETRY_JITTER_MS)`.
 - Errors carry a class: `RetryableError` / `NonRetryableError`; unknown errors default to retryable.
@@ -126,11 +132,13 @@ Handler registry maps `type → handler`; handlers receive `(job, ctx)` where `c
 
 ### catalog_import
 
-Payload: `{ csv: string, delimiter?: ',' }`. CSV header: `sku,name,price_cents,category,stock`. Parse; malformed header or empty file → `NonRetryableError`. Validate each row (sku nonempty, price_cents int ≥ 0, stock int ≥ 0); valid rows UPSERT into `products` by sku; invalid rows collected as `{line, error}`. Progress = processed/total. Result: `{rows_total, imported, failed_rows}`. Row failures do NOT fail the job.
+Payload: `{ csv: string, delimiter?: ',' }`. CSV header: `sku,name,price_cents,category,stock`. Parse; malformed header or empty file → `NonRetryableError`. Validate each row (sku nonempty, price_cents int ≥ 0, stock int ≥ 0); valid rows UPSERT into `products` by sku; invalid rows collected as `{line, error}`. Checkpoint every `CHECKPOINT_EVERY_ROWS` upserts; a retry re-parses the payload csv and **resumes from the bookmark**, skipping rows an earlier attempt already committed (safe either way — the upsert is idempotent). Result: `{rows_total, imported, failed_rows}`. Row failures do NOT fail the job.
 
 ### sales_report
 
-Payload: `{ csv: string, simulate_failures?: 0 }`. CSV header: `product_sku,quantity,unit_price_cents,category`. If `attempts <= simulate_failures` → throw `RetryableError('simulated transient failure')` — the retry demo hook. Parse; malformed header or empty file → `NonRetryableError`; invalid rows collected as `{line, error}` (same philosophy as catalog_import — they do not fail the job). Aggregate the valid rows: `total_orders`, `total_revenue_cents`, `avg_order_value_cents`, `by_category {orders, revenue_cents}`, `top_products` (top 5 by revenue, ties broken by sku). Progress reported per percent while walking rows. Result = the aggregate object + `failed_rows`.
+Payload: `{ csv: string, simulate_failures?: 0 }`. CSV header: `product_sku,quantity,unit_price_cents,category`. If `attempts <= simulate_failures` → throw `RetryableError('simulated transient failure')` — the retry demo hook. Parse; malformed header or empty file → `NonRetryableError`; invalid rows collected as `{line, error}` (same philosophy as catalog_import — they do not fail the job). Aggregate the valid rows: `total_orders`, `total_revenue_cents`, `avg_order_value_cents`, `by_category {orders, revenue_cents}`, `top_products` (top 5 by revenue, ties broken by sku). Checkpoint every `CHECKPOINT_EVERY_ROWS` rows; since the running totals live in memory, a retry ignores the old bookmark and recomputes from the start. Result = the aggregate object + `failed_rows`.
+
+**Production note.** In a real deployment the CSV would not travel inside the job payload: the client uploads it to object storage (e.g. S3, possibly via a presigned URL), the payload carries only the object key, and the worker streams the file row by row. That keeps payloads tiny, removes the body-size ceiling, holds memory flat regardless of file size — and makes resume-from-checkpoint work by seeking into the stream. Carrying the CSV in the payload here is a deliberate simplification for this exercise.
 
 ## Deployment (docker compose, cold start, single command)
 
@@ -142,7 +150,7 @@ Pre-rendered to `docs/diagrams/*.svg` so no mermaid plugin is needed to view the
 
 ### Job state machine
 
-<img src="docs/diagrams/job-state-machine.svg" alt="Job state machine" width="820">
+<img src="docs/diagrams/job-state-machine.svg" alt="Job state machine" width="720">
 
 <details><summary>mermaid source</summary>
 
@@ -162,7 +170,7 @@ A job waits in `pending` until exactly one worker claims it (`attempts+1`, lease
 
 ### Happy path — submit, heartbeat, complete
 
-<img src="docs/diagrams/happy-path.svg" alt="Happy path — submit, heartbeat, complete" width="640">
+<img src="docs/diagrams/happy-path.svg" alt="Happy path — submit, heartbeat, complete" width="1200">
 
 <details><summary>mermaid source</summary>
 
@@ -182,24 +190,24 @@ sequenceDiagram
     end
     P-->>W: job (running, attempts=1, lease +60s)
 
-    loop per unit of work
-        W->>P: reportProgress(pct) — progress=pct AND lease=now()+60s (heartbeat)
+    loop every CHECKPOINT_EVERY_ROWS rows
+        W->>P: checkpoint(done, total) — bookmark AND lease=now()+60s (heartbeat)
         C->>A: GET /jobs/:id
-        A-->>C: {status: running, progress: pct}
+        A-->>C: {status: running, progress: done/total}
     end
 
-    W->>P: complete — succeeded, result, progress=100
+    W->>P: complete — succeeded, result
     C->>A: GET /jobs/:id
     A-->>C: {status: succeeded, result}
 ```
 
 </details>
 
-Note the inner loop: progress report and lease extension are one statement, as described under [Progress update](#progress-update-also-the-workers-heartbeat).
+Note the inner loop: the checkpoint bookmark and the lease extension are one statement, as described under [Checkpoint](#checkpoint-resume-bookmark--heartbeat--progress).
 
 ### Failure classification, backoff and jitter
 
-<img src="docs/diagrams/retry-backoff.svg" alt="Failure classification, backoff and jitter" width="760">
+<img src="docs/diagrams/retry-backoff.svg" alt="Failure classification, backoff and jitter" width="1000">
 
 <details><summary>mermaid source</summary>
 
@@ -220,7 +228,7 @@ Unknown errors count as retryable. The wait is `min(RETRY_CAP_MS, RETRY_BASE_MS 
 
 ### Crash recovery — lease + reaper
 
-<img src="docs/diagrams/crash-recovery.svg" alt="Crash recovery — lease and reaper" width="640">
+<img src="docs/diagrams/crash-recovery.svg" alt="Crash recovery — lease and reaper" width="1200">
 
 <details><summary>mermaid source</summary>
 
@@ -231,7 +239,7 @@ sequenceDiagram
     participant R as Reaper loop
 
     W->>P: claim → lease_expires_at = now()+60s
-    W->>P: reportProgress(30) → lease extended
+    W->>P: checkpoint(500, 2000) → lease extended
     Note over W: worker crashes (kill -9, OOM)<br/>no exception, no cleanup
     Note over P: job stuck in running,<br/>lease_expires_at passes silently
 
@@ -270,7 +278,7 @@ Auth = sha256 of `X-API-Key` looked up in `api_keys` with `timingSafeEqual`. Siz
 
 ### Idempotent submission — why the Idempotency-Key exists
 
-<img src="docs/diagrams/idempotent-submission.svg" alt="Idempotent submission" width="640">
+<img src="docs/diagrams/idempotent-submission.svg" alt="Idempotent submission" width="1000">
 
 <details><summary>mermaid source</summary>
 
@@ -300,5 +308,5 @@ sequenceDiagram
 ## Test strategy (the suite is the deliverable's spine)
 
 - **Unit**: backoff math (inject RNG for determinism) · Zod schemas accept/reject tables · CSV row validation · error classification · auth guard.
-- **Integration (Testcontainers)**: the core guarantee test — insert 50 pending jobs, run 10 parallel claimers until drained, assert every job claimed exactly once and processed exactly once · retry path: failing job returns to pending with attempts+1 and run_at in the future · attempts exhaustion → failed · reaper requeues an expired lease · reaper permanently fails an expired lease at max attempts · idempotency replay returns same id · catalog_import end-to-end incl. partial failures · sales_report end-to-end over an uploaded orders CSV incl. invalid rows and simulate_failures.
+- **Integration (Testcontainers)**: the core guarantee test — insert 50 pending jobs, run 10 parallel claimers until drained, assert every job claimed exactly once and processed exactly once · retry path: failing job returns to pending with attempts+1 and run_at in the future · attempts exhaustion → failed · reaper requeues an expired lease · reaper permanently fails an expired lease at max attempts · idempotency replay returns same id · catalog_import end-to-end incl. partial failures and resume-from-checkpoint · sales_report end-to-end over an uploaded orders CSV incl. invalid rows and simulate_failures · checkpoint survives a retryable failure.
 - **E2E (Supertest)**: 401 without key · submit→poll to succeeded with worker running · list filters + cursor walk · 413 oversized payload · healthz.

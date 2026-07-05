@@ -324,7 +324,7 @@ describe('api (e2e)', () => {
   it('runs a submitted job to succeeded while the client polls', async () => {
     const worker = new WorkerService(new JobsRepository(pool, config), config, {
       catalog_import: async (_job, ctx) => {
-        await ctx.reportProgress(50);
+        await ctx.checkpoint(1, 2);
         return { imported: 1 };
       },
     });

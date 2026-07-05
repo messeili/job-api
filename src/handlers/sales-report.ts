@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { AppConfig } from '../config/config';
 import { salesReportSchema } from '../jobs/payloads';
 import { NonRetryableError, RetryableError } from '../queue/errors';
 import type { JobHandler } from './registry';
@@ -74,7 +75,7 @@ interface Bucket {
   revenue_cents: number;
 }
 
-export function salesReport(): JobHandler {
+export function salesReport(config: AppConfig): JobHandler {
   return async (job, ctx) => {
     const payload = salesReportSchema.safeParse(job.payload);
     if (!payload.success) {
@@ -86,14 +87,13 @@ export function salesReport(): JobHandler {
       throw new RetryableError('simulated transient failure');
     }
     const { rows, failed_rows } = parseOrdersCsv(payload.data.csv);
-    const total = rows.length + failed_rows.length;
 
     const by_category: Record<string, Bucket> = {};
     const bySku = new Map<string, Bucket>();
     let revenue = 0;
-    // Failed rows count as processed too — only valid rows are aggregated.
-    let processed = failed_rows.length;
-    let reported = -1;
+    // The aggregation lives in memory, so unlike catalog_import a retry
+    // cannot resume from job.checkpoint — it always starts over.
+    let done = 0;
     for (const row of rows) {
       const line_cents = row.quantity * row.unit_price_cents;
       revenue += line_cents;
@@ -110,12 +110,9 @@ export function salesReport(): JobHandler {
       product.orders++;
       product.revenue_cents += line_cents;
       bySku.set(row.product_sku, product);
-      processed++;
-      const pct = Math.floor((processed / total) * 100);
-      // One DB update per percent, not per row.
-      if (pct !== reported) {
-        reported = pct;
-        await ctx.reportProgress(pct);
+      done++;
+      if (done % config.CHECKPOINT_EVERY_ROWS === 0 || done === rows.length) {
+        await ctx.checkpoint(done, rows.length);
       }
     }
     if (failed_rows.length > 0) {

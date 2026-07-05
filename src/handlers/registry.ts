@@ -4,7 +4,7 @@ import type { Job } from '../queue/jobs.repository';
 export const HANDLERS = Symbol('HANDLERS');
 
 export interface HandlerContext {
-  reportProgress(pct: number): Promise<void>;
+  checkpoint(done: number, total: number): Promise<void>;
   logger: Logger;
 }
 

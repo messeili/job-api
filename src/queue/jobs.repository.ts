@@ -26,7 +26,8 @@ export interface Job {
   max_attempts: number;
   run_at: Date;
   lease_expires_at: Date | null;
-  progress: number;
+  checkpoint: number;
+  total: number | null;
   result: unknown;
   last_error: string | null;
   idempotency_key: string | null;
@@ -158,23 +159,27 @@ export class JobsRepository {
 
   async complete(id: string, result: unknown): Promise<void> {
     await this.pool.query(
-      `UPDATE jobs SET status = 'succeeded', progress = 100, result = $2,
+      `UPDATE jobs SET status = 'succeeded', result = $2,
          lease_expires_at = NULL, updated_at = now()
        WHERE id = $1 AND status = 'running'`,
       [id, JSON.stringify(result)],
     );
   }
 
-  async updateProgress(
+  // The bookmark write doubles as the heartbeat: saving how far the job
+  // got also extends the lease. It survives requeue so a retry can skip
+  // work that is already committed.
+  async checkpoint(
     id: string,
-    progress: number,
+    done: number,
+    total: number,
     leaseSeconds: number,
   ): Promise<void> {
     await this.pool.query(
-      `UPDATE jobs SET progress = $2,
-         lease_expires_at = now() + make_interval(secs => $3), updated_at = now()
+      `UPDATE jobs SET checkpoint = $2, total = $3,
+         lease_expires_at = now() + make_interval(secs => $4), updated_at = now()
        WHERE id = $1 AND status = 'running'`,
-      [id, progress, leaseSeconds],
+      [id, done, total, leaseSeconds],
     );
   }
 

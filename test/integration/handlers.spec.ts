@@ -49,8 +49,8 @@ describe('job handlers', () => {
     };
     repo = new JobsRepository(pool, config);
     registry = {
-      catalog_import: catalogImport(pool),
-      sales_report: salesReport(),
+      catalog_import: catalogImport(pool, config),
+      sales_report: salesReport(config),
     };
   }, 120000);
 
@@ -64,18 +64,23 @@ describe('job handlers', () => {
     await pool.query(`DELETE FROM products WHERE sku LIKE 'TST-%'`);
   });
 
-  function stubCtx(progress: number[]): HandlerContext {
+  function stubCtx(reports: number[][]): HandlerContext {
     return {
-      reportProgress: (pct) => {
-        progress.push(pct);
+      checkpoint: (done, total) => {
+        reports.push([done, total]);
         return Promise.resolve();
       },
       logger: pino({ level: 'silent' }),
     };
   }
 
-  function makeJob(type: string, payload: unknown, attempts = 1): Job {
-    return { type, payload, attempts } as Job;
+  function makeJob(
+    type: string,
+    payload: unknown,
+    attempts = 1,
+    checkpoint = 0,
+  ): Job {
+    return { type, payload, attempts, checkpoint } as Job;
   }
 
   async function insertJob(type: string, payload: unknown): Promise<string> {
@@ -133,7 +138,8 @@ describe('job handlers', () => {
             { line: 5, error: expect.stringContaining('stock') as string },
           ],
         });
-        expect(job.progress).toBe(100);
+        expect(job.checkpoint).toBe(3);
+        expect(job.total).toBe(3);
       } finally {
         await worker.stop();
       }
@@ -203,23 +209,49 @@ describe('job handlers', () => {
       await pool.query(`DELETE FROM products WHERE sku = 'TST-DEF'`);
     });
 
-    it('reports progress as rows are processed', async () => {
+    it('saves a checkpoint every CHECKPOINT_EVERY_ROWS rows and at the end', async () => {
+      const handler = catalogImport(pool, {
+        ...config,
+        CHECKPOINT_EVERY_ROWS: 4,
+      });
       const rows = Array.from(
         { length: 10 },
         (_, i) => `TST-P${i},Progress ${i},100,tools,1`,
       );
       const csv = ['sku,name,price_cents,category,stock', ...rows].join('\n');
-      const progress: number[] = [];
+      const reports: number[][] = [];
 
-      await registry.catalog_import(
-        makeJob('catalog_import', { csv, delimiter: ',' }),
-        stubCtx(progress),
+      await handler(makeJob('catalog_import', { csv }), stubCtx(reports));
+
+      expect(reports).toEqual([
+        [4, 10],
+        [8, 10],
+        [10, 10],
+      ]);
+      await pool.query(`DELETE FROM products WHERE sku LIKE 'TST-P%'`);
+    });
+
+    it('resumes from the checkpoint, skipping rows already imported', async () => {
+      const csv = [
+        'sku,name,price_cents,category,stock',
+        'TST-R1,First,100,tools,1',
+        'TST-R2,Second,200,tools,2',
+        'TST-R3,Third,300,tools,3',
+      ].join('\n');
+
+      const result = await registry.catalog_import(
+        makeJob('catalog_import', { csv }, 2, 2),
+        stubCtx([]),
       );
 
-      expect(progress.length).toBeGreaterThan(1);
-      expect(progress).toEqual([...progress].sort((a, b) => a - b));
-      expect(progress[progress.length - 1]).toBe(100);
-      await pool.query(`DELETE FROM products WHERE sku LIKE 'TST-P%'`);
+      // The bookmark says rows 1-2 were saved by the earlier attempt, so
+      // this run must only write row 3.
+      const { rows } = await pool.query<{ sku: string }>(
+        `SELECT sku FROM products WHERE sku LIKE 'TST-R%' ORDER BY sku`,
+      );
+      expect(rows).toEqual([{ sku: 'TST-R3' }]);
+      expect(result).toEqual({ rows_total: 3, imported: 3, failed_rows: [] });
+      await pool.query(`DELETE FROM products WHERE sku LIKE 'TST-R%'`);
     });
   });
 
@@ -260,16 +292,30 @@ describe('job handlers', () => {
     };
 
     it('aggregates an uploaded orders csv with deterministic top products', async () => {
-      const progress: number[] = [];
-      const result = (await registry.sales_report(
+      const handler = salesReport({ ...config, CHECKPOINT_EVERY_ROWS: 3 });
+      const reports: number[][] = [];
+      const result = (await handler(
         makeJob('sales_report', { csv: ordersCsv, simulate_failures: 0 }),
-        stubCtx(progress),
+        stubCtx(reports),
       )) as SalesReportResult;
 
       expect(result).toEqual(expected);
-      expect(progress.length).toBeGreaterThan(1);
-      expect(progress).toEqual([...progress].sort((a, b) => a - b));
-      expect(progress[progress.length - 1]).toBe(100);
+      expect(reports).toEqual([
+        [3, 7],
+        [6, 7],
+        [7, 7],
+      ]);
+    });
+
+    it('ignores a stale checkpoint from an earlier attempt and recomputes', async () => {
+      // The aggregation lives in memory, so a retry cannot resume; it
+      // must start over even when the job row carries an old bookmark.
+      const result = (await registry.sales_report(
+        makeJob('sales_report', { csv: ordersCsv, simulate_failures: 0 }, 2, 5),
+        stubCtx([]),
+      )) as SalesReportResult;
+
+      expect(result).toEqual(expected);
     });
 
     it('collects invalid rows without failing and excludes them from the aggregate', async () => {

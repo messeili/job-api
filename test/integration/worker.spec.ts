@@ -78,29 +78,33 @@ describe('worker', () => {
     }
   }
 
-  it('updateProgress sets progress and extends the lease, only while running', async () => {
+  it('checkpoint saves the bookmark and extends the lease, only while running', async () => {
     const id = await insertJob('work');
     await repo.claim(60);
 
-    await repo.updateProgress(id, 42, 7200);
-    const { rows } = await pool.query<{ progress: number; extended: boolean }>(
-      `SELECT progress, lease_expires_at > now() + interval '1 hour' AS extended
+    await repo.checkpoint(id, 42, 100, 7200);
+    const { rows } = await pool.query<{
+      checkpoint: number;
+      total: number;
+      extended: boolean;
+    }>(
+      `SELECT checkpoint, total, lease_expires_at > now() + interval '1 hour' AS extended
        FROM jobs WHERE id = $1`,
       [id],
     );
-    expect(rows[0]).toEqual({ progress: 42, extended: true });
+    expect(rows[0]).toEqual({ checkpoint: 42, total: 100, extended: true });
 
     await repo.complete(id, null);
-    await repo.updateProgress(id, 7, 60);
-    expect((await fetchJob(id)).progress).toBe(100);
+    await repo.checkpoint(id, 7, 100, 60);
+    expect((await fetchJob(id)).checkpoint).toBe(42);
   });
 
   it('processes a job through its handler to succeeded', async () => {
-    const seen: number[] = [];
+    const seen: number[][] = [];
     const worker = makeWorker({
       work: async (job, ctx) => {
-        await ctx.reportProgress(50);
-        seen.push(50);
+        await ctx.checkpoint(1, 2);
+        seen.push([1, 2]);
         return { answer: 42 };
       },
     });
@@ -113,8 +117,9 @@ describe('worker', () => {
         return j.status === 'succeeded' ? j : null;
       });
       expect(job.result).toEqual({ answer: 42 });
-      expect(job.progress).toBe(100);
-      expect(seen).toEqual([50]);
+      expect(job.checkpoint).toBe(1);
+      expect(job.total).toBe(2);
+      expect(seen).toEqual([[1, 2]]);
     } finally {
       await worker.stop();
     }

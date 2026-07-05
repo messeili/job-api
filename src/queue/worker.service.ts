@@ -79,8 +79,8 @@ export class WorkerService {
     }
     try {
       const result = await handler(job, {
-        reportProgress: (pct) =>
-          this.jobs.updateProgress(job.id, pct, this.config.LEASE_SECONDS),
+        checkpoint: (done, total) =>
+          this.jobs.checkpoint(job.id, done, total, this.config.LEASE_SECONDS),
         logger,
       });
       await this.jobs.complete(job.id, result);

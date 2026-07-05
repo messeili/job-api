@@ -22,6 +22,7 @@ const envSchema = z.object({
   RETRY_JITTER_MS: intWithDefault(1000),
   MAX_ATTEMPTS: intWithDefault(5, { min: 1 }),
   MAX_PAYLOAD_BYTES: intWithDefault(1048576, { min: 1 }),
+  CHECKPOINT_EVERY_ROWS: intWithDefault(25, { min: 1 }),
 });
 
 export type AppConfig = z.infer<typeof envSchema>;
